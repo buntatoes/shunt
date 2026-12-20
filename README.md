@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
 
-A standalone automotive and battery-lab measurement viewer, live CAN logger, and CLI written in pure [H](https://github.com/hlangdev/h-lang).
+An automotive and battery-lab measurement viewer, live CAN logger, and CLI written in [H](https://github.com/hlangdev/h-lang).
 
 Shunt reads and writes ASAM MDF4 / MDF4.3 measurement files, decodes Vector `.dbc` CAN and CAN-FD bus logs, computes battery-pack cell statistics and charge/discharge cycles, captures live CAN traffic, exports to CSV, JSON, MDF4, and Apache Parquet, and renders synchronized multi-axis waveforms in a native desktop window.
 
@@ -29,7 +29,7 @@ With `curl` (Linux, FreeBSD, and macOS; requires `hlc` v0.5.0+):
 curl -fsSL https://raw.githubusercontent.com/buntatoes/shunt/main/scripts/install.sh | sh
 ```
 
-With PowerShell (Windows; requires `hlc` v0.5.0+):
+With PowerShell (Windows; requires `hlc` v0.5.0+; not yet tested on Windows):
 
 ```powershell
 irm https://raw.githubusercontent.com/buntatoes/shunt/main/scripts/install.ps1 | iex
