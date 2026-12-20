@@ -15,6 +15,26 @@ Shunt reads and writes ASAM MDF4 / MDF4.3 measurement files, decodes Vector `.db
 - **Exports & CLI:** Headless `shunt-cli` and unified `shunt` subcommands for `inspect`, `stats`, `decode-can`, `battery`, `export-csv`, `export-json`, `export-mf4`, `export-parquet`, `record`, `gen-fixtures`, and `verify`.
 - **Desktop GUI:** Cross-platform `hlgui` / `hlwin` / `hlgraphics` interface with min-max decimated waveform plotting, dual A/B cursors, battery heatmaps, CAN frame and bit-layout inspector, metadata/block browser, live capture dashboard, dark/light/high-contrast themes, and headless PPM snapshot output.
 
+## Install
+
+With [Homebrew](https://brew.sh) (Linux and macOS):
+
+```sh
+brew install hlangdev/hlang/shunt
+```
+
+With `curl` (Linux, FreeBSD, and macOS; requires `hlc` v0.5.0+):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/buntatoes/shunt/main/scripts/install.sh | sh
+```
+
+With PowerShell (Windows; requires `hlc` v0.5.0+):
+
+```powershell
+irm https://raw.githubusercontent.com/buntatoes/shunt/main/scripts/install.ps1 | iex
+```
+
 ## Building & Usage
 
 Requires the [H toolchain](https://github.com/hlangdev/h-lang) (`hlc`, `v0.5.0+`) and a sibling checkout of [`hllibs`](https://github.com/hlangdev/hllibs) at `../hllibs`.

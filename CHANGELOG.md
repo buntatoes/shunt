@@ -22,3 +22,4 @@ All notable changes to Shunt are documented in this file.
 - Headless CLI (`build/shunt-cli` and `shunt <subcommand>`) supporting `inspect`, `stats`, `decode-can`, `battery`, `export-csv`, `export-json`, `export-mf4`, `export-parquet`, `record`, `gen-fixtures`, and `verify`.
 - Cross-platform desktop GUI (`build/shunt`, built on `hlgui`, `hlwin`, `hlgraphics`): dark/light/high-contrast themes, collapsible channel rail, custom min-max decimated waveform plotter with dual draggable A/B cursors, cycle bands & staggered `EV` markers, 96-cell voltage & 16-probe temperature heatmaps, clickable cycle table, CAN trace & byte/signal inspector, metadata/XML/attachment extractor, live capture dashboard, file browser modal, and `--headless <ppm>` snapshot rendering.
 - Automated unit and headless pixel-readback test suites (`tests/*_test.hln`).
+- Cross-platform install scripts (`scripts/install.sh` and `scripts/install.ps1`) and overridable `HLLIBS_DIR` in `Makefile`.

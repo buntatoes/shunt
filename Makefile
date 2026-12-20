@@ -1,6 +1,7 @@
 HLC ?= hlc
 OPT ?= -O2
-INC := -I src -I ../hllibs
+HLLIBS_DIR ?= ../hllibs
+INC := -I src -I $(HLLIBS_DIR)
 
 .PHONY: all build cli test fixtures headless clean
 
