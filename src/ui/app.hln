@@ -1,0 +1,151 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Top-level Shunt desktop UI layout combining toolbar, channel rail, 5 workspace tabs,
+# file browser modal, and status/toast bar.
+
+import "std/str" as str
+import "hlgui/src/ui" as ui
+import "hlgui/src/widgets_ext" as wx
+import "ui/theme" as th
+import "ui/state" as st_mod
+import "ui/waveform" as wf
+import "ui/battery_view" as bv
+import "ui/can_view" as cvw
+import "ui/meta_view" as mv
+import "ui/live_view" as lv
+import "ui/file_browser" as fb
+
+def draw_channel_rail(u: ui.Ui, app: st_mod.AppState, height: I32) -> Void
+  u.vstack(6) do |v|
+    v.heading("Signals (#{app.series.len})")
+    app.channel_filter = v.text_input("Filter", app.channel_filter)
+    v.hstack(24, 4) do |r|
+      if r.button("Key 4")
+        k: Usize = 0
+        vis_n: U32 = 0
+        while k < app.series.len
+          nm = app.series[k].name
+          on = (nm == "Pack_V" or nm == "Pack_I" or nm == "SoC" or nm == "Cell_042_V") and vis_n < 4
+          app.series[k].visible = on
+          if on
+            vis_n += 1
+          end
+          k += 1
+        end
+      end
+      if r.button("Clear")
+        k: Usize = 0
+        while k < app.series.len
+          app.series[k].visible = false
+          k += 1
+        end
+      end
+    end
+    sc_h = height - 108
+    if sc_h < 120
+      sc_h = 120
+    end
+    v.scroll_area("chan_rail_scroll", 0, sc_h) do |sc|
+      i: Usize = 0
+      shown: Usize = 0
+      while i < app.series.len and shown < 140
+        s = app.series[i]
+        if app.channel_filter.len == 0 or str.index_of(s.name, app.channel_filter) != nil
+          lbl = s.name
+          if s.unit.len > 0
+            lbl = "#{s.name} [#{s.unit}]"
+          end
+          s.visible = sc.checkbox(lbl, s.visible)
+          shown += 1
+        end
+        i += 1
+      end
+    end
+  end
+end
+
+def render_shunt_app(u: ui.Ui, app: st_mod.AppState, win_h: I32) -> Bool
+  u.vstack(8) do |root|
+    # Top toolbar & status pills
+    root.hstack(34, 8) do |bar|
+      bar.heading("SHUNT")
+      if bar.button("Open MDF4")
+        app.browser_mode = 0
+        app.browser_filter = ".mf4"
+        app.browser_open = true
+      end
+      if bar.button("Load DBC")
+        app.browser_mode = 1
+        app.browser_filter = ".dbc"
+        app.browser_open = true
+      end
+      if bar.button("Sample")
+        app.mdf_path = ""
+        app.ensure_sample_workspace()
+      end
+      if bar.button("Theme")
+        app.theme_mode = (app.theme_mode + 1) % 3
+      end
+      if app.mdf_version > 0
+        bar.badge("MDF #{app.mdf_version}", u.theme.accent)
+      end
+      if app.mdf_mmap
+        bar.badge("mmap", u.theme.success)
+      end
+      if app.mdf_unfin
+        bar.badge("UNFINALIZED", u.theme.warning)
+      end
+      bar.badge("#{app.dbcs.len} DBC", u.theme.success)
+      bar.badge("#{app.can_frames.len} CAN", u.theme.warning)
+    end
+
+    # Primary workspace tabs
+    tab_names = ["Waveforms", "Battery Pack", "CAN Trace", "Metadata", "Live Capture"]
+    app.active_tab = root.tabs(tab_names, app.active_tab)
+
+    body_h = win_h - 144
+    if body_h < 340
+      body_h = 340
+    end
+    _ = root.split_h(
+      "main_split",
+      body_h,
+      0.20.to_f32,
+      0.14.to_f32,
+      0.35.to_f32,
+      fn() -> Void do
+        draw_channel_rail(root, app, body_h)
+      end,
+      fn() -> Void do
+        if app.active_tab == 0
+          wf.draw_waveform_tab(root, app, body_h)
+        elsif app.active_tab == 1
+          bv.draw_battery_tab(root, app, body_h)
+        elsif app.active_tab == 2
+          cvw.draw_can_tab(root, app, body_h)
+        elsif app.active_tab == 3
+          mv.draw_meta_tab(root, app, body_h)
+        else
+          lv.draw_live_tab(root, app, body_h)
+        end
+      end
+    )
+
+    root.muted_label("Status: #{app.status_msg}   |   #{app.mdf_path}")
+  end
+
+  if app.toast_frames > 0
+    app.toast_frames -= 1
+    kind = wx.ToastKind.info
+    if app.toast_is_err
+      kind = wx.ToastKind.error
+    end
+    if !u.toast(app.toast_msg, kind)
+      app.toast_frames = 0
+    end
+  end
+
+  fb.draw_file_browser_modal(u, app)
+  app.live_running
+end

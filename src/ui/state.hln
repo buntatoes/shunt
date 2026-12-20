@@ -1,0 +1,369 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Shared application state for the Shunt desktop GUI and headless renderer.
+
+import "std/fs" as fs
+import "std/math" as math
+import "os/platform" as plat
+import "core/signal" as sig
+import "mdf/types" as mt
+import "mdf/reader" as mr
+import "mdf/writer" as mw
+import "mdf/bus_extract" as bx
+import "dbc/ast" as dast
+import "dbc/parser" as dp
+import "dbc/decode_stream" as ds
+import "battery/pack_map" as pm
+import "battery/metrics" as bm
+import "battery/cycles" as cyc
+import "can/types" as cant
+import "can/virtual_replay" as vr
+import "can/socketcan_linux" as scan
+import "can/recorder" as rec
+import "fixtures/generator" as gen
+
+class AppState
+  active_tab: I32
+  theme_mode: I32
+  mdf_path: String
+  mdf_version: U16
+  mdf_unfin: Bool
+  mdf_mmap: Bool
+  mdf_file: mr.MdfFile?
+  series: Array[sig.SignalSeries]
+  dbcs: Array[dast.DbcDatabase]
+  can_frames: Array[cant.CanFrame]
+  pack_map: pm.PackChannelMap
+  pack_profile: pm.BatteryProfile
+  cycles: Array[cyc.CycleSummary]
+  kpis: bm.PackKpis
+  channel_filter: String
+  can_filter: String
+  selected_frame_idx: I32
+  selected_cycle_idx: I32
+  view_t_min: F64
+  view_t_max: F64
+  full_t_min: F64
+  full_t_max: F64
+  cursor_a_s: F64
+  cursor_b_s: F64
+  dragging_cursor: I32
+  panning: Bool
+  pan_start_x: I32
+  pan_start_t_min: F64
+  pan_start_t_max: F64
+  stacked_mode: Bool
+  show_cycles: Bool
+  show_events: Bool
+  status_msg: String
+  toast_msg: String
+  toast_is_err: Bool
+  toast_frames: I32
+  browser_open: Bool
+  browser_dir: String
+  browser_filter: String
+  browser_mode: I32
+  live_running: Bool
+  live_recording: Bool
+  live_iface_idx: I32
+  live_vsrc: vr.VirtualBmsSource
+  live_sock: scan.SocketCanHandle?
+  live_recorder: rec.CanMdfRecorder?
+  live_rx_count: U64
+  live_recent_frames: Array[cant.CanFrame]
+  live_soc_history: Array[F32]
+  live_i_history: Array[F32]
+  live_v_history: Array[F32]
+
+  def initialize()
+    @active_tab = 0
+    @theme_mode = 0
+    @mdf_path = ""
+    @mdf_version = 0
+    @mdf_unfin = false
+    @mdf_mmap = false
+    @mdf_file = nil
+    @series = Array[sig.SignalSeries].new()
+    @dbcs = Array[dast.DbcDatabase].new()
+    @can_frames = Array[cant.CanFrame].new()
+    @pack_map = pm.PackChannelMap.new()
+    @pack_profile = pm.BatteryProfile.new()
+    @cycles = Array[cyc.CycleSummary].new()
+    @kpis = bm.PackKpis.new(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0)
+    @channel_filter = ""
+    @can_filter = ""
+    @selected_frame_idx = 0
+    @selected_cycle_idx = -1
+    @view_t_min = 0.0
+    @view_t_max = 100.0
+    @full_t_min = 0.0
+    @full_t_max = 100.0
+    @cursor_a_s = 25.0
+    @cursor_b_s = 75.0
+    @dragging_cursor = 0
+    @panning = false
+    @pan_start_x = 0
+    @pan_start_t_min = 0.0
+    @pan_start_t_max = 100.0
+    @stacked_mode = false
+    @show_cycles = true
+    @show_events = true
+    @status_msg = "Ready"
+    @toast_msg = ""
+    @toast_is_err = false
+    @toast_frames = 0
+    @browser_open = false
+    @browser_dir = "."
+    @browser_filter = ".mf4"
+    @browser_mode = 0
+    @live_running = false
+    @live_recording = false
+    @live_iface_idx = 0
+    @live_vsrc = vr.VirtualBmsSource.new(0)
+    @live_sock = nil
+    @live_recorder = nil
+    @live_rx_count = 0
+    @live_recent_frames = Array[cant.CanFrame].new()
+    @live_soc_history = Array[F32].new()
+    @live_i_history = Array[F32].new()
+    @live_v_history = Array[F32].new()
+  end
+
+  def show_toast(msg: String, is_err: Bool = false) -> Void
+    @toast_msg = msg
+    @toast_is_err = is_err
+    @toast_frames = 180
+    @status_msg = msg
+  end
+
+  def recompute_analytics() -> Void
+    @pack_map = pm.auto_discover_pack(@series)
+    @kpis = bm.compute_pack_kpis(@series, @pack_map, @pack_profile)
+    @cycles = cyc.segment_cycles(@series, @pack_map, @pack_profile, 5.0)
+    t_lo = math.f64_pos_inf()
+    t_hi = 0.0 - math.f64_pos_inf()
+    i: Usize = 0
+    while i < @series.len
+      s = @series[i]
+      if s.len() > 0
+        if s.times_s[0] < t_lo
+          t_lo = s.times_s[0]
+        end
+        if s.times_s[s.len() - 1] > t_hi
+          t_hi = s.times_s[s.len() - 1]
+        end
+      end
+      i += 1
+    end
+    if !math.is_finite_f64(t_lo) or !math.is_finite_f64(t_hi) or t_hi <= t_lo
+      t_lo = 0.0
+      t_hi = 10.0
+    end
+    @full_t_min = t_lo
+    @full_t_max = t_hi
+    @view_t_min = t_lo
+    @view_t_max = t_hi
+    @cursor_a_s = t_lo + (t_hi - t_lo) * 0.28
+    @cursor_b_s = t_lo + (t_hi - t_lo) * 0.64
+  end
+
+  def reset_zoom() -> Void
+    @view_t_min = @full_t_min
+    @view_t_max = @full_t_max
+  end
+
+  def load_mdf(path: String) -> Bool
+    ores = mr.open_mdf(path)
+    match ores
+    when .err(e)
+      self.show_toast("Failed to open MDF4: #{e}", true)
+      return false
+    when .ok(mdf)
+      prev = @mdf_file
+      if prev != nil
+        prev.close()
+      end
+      @mdf_file = mdf
+      @mdf_path = path
+      @mdf_version = mdf.id_blk.version
+      @mdf_unfin = mdf.id_blk.is_unfinalized()
+      @mdf_mmap = mdf.fv.is_mapped()
+      @series = Array[sig.SignalSeries].new()
+      @can_frames = Array[cant.CanFrame].new()
+
+      chans = mdf.list_all_channels()
+      cidx: Usize = 0
+      vis_count: U32 = 0
+      while cidx < chans.len
+        ch = chans[cidx]
+        if !ch.is_master() and !ch.is_composite_member
+          sr = mdf.read_channel_series(ch)
+          match sr
+          when .ok(s)
+            s.color_idx = @series.len.to_u32
+            # Auto-show primary pack/key signals up to 4 traces so initial plot is rich & clean
+            is_key = s.name == "Pack_V" or s.name == "Pack_I" or s.name == "SoC" or s.name == "Cell_042_V" or s.name == "HV_Bus_V" or s.name == "HV_Bus_I" or s.name == "Col_Cell_V"
+            if is_key and vis_count < 4
+              s.visible = true
+              vis_count += 1
+            end
+            @series.push(s)
+          when .err(_)
+          end
+        end
+        cidx += 1
+      end
+      if vis_count == 0 and @series.len > 0
+        k: Usize = 0
+        while k < @series.len and k < 3
+          @series[k].visible = true
+          k += 1
+        end
+      end
+
+      fres = bx.extract_all_can_frames(mdf)
+      match fres
+      when .ok(fr)
+        @can_frames = fr
+      when .err(_)
+      end
+      self.decode_attached_dbcs()
+      self.recompute_analytics()
+      self.show_toast("Loaded #{path} (MDF #{@mdf_version}, #{@series.len} ch, #{@can_frames.len} frames)", false)
+      return true
+    end
+  end
+
+  def decode_attached_dbcs() -> Void
+    if @can_frames.len == 0 or @dbcs.len == 0
+      return
+    end
+    # Drop previously decoded DBC series before appending fresh decode
+    kept = Array[sig.SignalSeries].new()
+    i: Usize = 0
+    while i < @series.len
+      if @series[i].origin != sig.SignalOrigin.dbc
+        kept.push(@series[i])
+      end
+      i += 1
+    end
+    dec_s = ds.decode_frames_to_series(@can_frames.as_slice, @dbcs)
+    j: Usize = 0
+    while j < dec_s.len
+      s = dec_s[j]
+      s.color_idx = kept.len.to_u32
+      if j < 4
+        s.visible = true
+      end
+      kept.push(s)
+      j += 1
+    end
+    @series = kept
+  end
+
+  def load_dbc(path: String, bus: U16 = 0) -> Bool
+    dr = dp.load_dbc_file(path, bus)
+    match dr
+    when .err(e)
+      self.show_toast("DBC error: #{e}", true)
+      return false
+    when .ok(db)
+      @dbcs.push(db)
+      self.decode_attached_dbcs()
+      self.recompute_analytics()
+      self.show_toast("Loaded DBC #{path} (#{db.messages.len} msgs, bus #{bus})", false)
+      return true
+    end
+  end
+
+  def step_live(frames_per_tick: Usize = 2) -> Void
+    if !@live_running
+      return
+    end
+    batch = Array[cant.CanFrame].new()
+    if @live_iface_idx == 0
+      _ = @live_vsrc.next_batch(batch, frames_per_tick)
+    else
+      sk = @live_sock
+      if sk != nil
+        _ = sk.poll_batch(batch, 32)
+      end
+    end
+    i: Usize = 0
+    while i < batch.len
+      fr = batch[i]
+      @live_rx_count += 1
+      @live_recent_frames.push(fr)
+      if @live_recent_frames.len > 120
+        next_arr = Array[cant.CanFrame].new()
+        k: Usize = @live_recent_frames.len - 100
+        while k < @live_recent_frames.len
+          next_arr.push(@live_recent_frames[k])
+          k += 1
+        end
+        @live_recent_frames = next_arr
+      end
+      if fr.can_id == 0x100 and fr.len >= 5
+        pv = ((fr.data[0].to_u32 | (fr.data[1].to_u32 << 8)).to_f32) * 0.1.to_f32
+        pi_raw = (fr.data[2].to_u32 | (fr.data[3].to_u32 << 8)).to_u16
+        pi_s = pi_raw.to_i32
+        if pi_s >= 32768
+          pi_s -= 65536
+        end
+        soc = fr.data[4].to_f32 * 0.5.to_f32
+        @live_v_history.push(pv)
+        @live_i_history.push(pi_s.to_f32 * 0.1.to_f32)
+        @live_soc_history.push(soc)
+        if @live_v_history.len > 160
+          nv = Array[F32].new()
+          ni = Array[F32].new()
+          ns = Array[F32].new()
+          k: Usize = 1
+          while k < @live_v_history.len
+            nv.push(@live_v_history[k])
+            ni.push(@live_i_history[k])
+            ns.push(@live_soc_history[k])
+            k += 1
+          end
+          @live_v_history = nv
+          @live_i_history = ni
+          @live_soc_history = ns
+        end
+      end
+      rec_opt = @live_recorder
+      if @live_recording and rec_opt != nil
+        _ = rec_opt.push_frame(fr)
+        _ = rec_opt.drain_ring()
+      end
+      i += 1
+    end
+  end
+
+  def ensure_sample_workspace() -> Void
+    if @mdf_path.len > 0
+      return
+    end
+    dir = plat.join_path(fs.temp_dir(), "shunt_demo_fx")
+    _ = gen.generate_all_fixtures(dir)
+    _ = self.load_mdf(plat.join_path(dir, "bms_pack_v41.mf4"))
+    _ = self.load_dbc(plat.join_path(dir, "ev_powertrain.dbc"), 0)
+    # Also seed CAN frames from canfd_bus.mf4 so the CAN Trace tab is immediately populated in demo mode
+    can_res = mr.open_mdf(plat.join_path(dir, "canfd_bus.mf4"))
+    match can_res
+    when .ok(cmdf)
+      defer cmdf.close()
+      fr_r = bx.extract_all_can_frames(cmdf)
+      match fr_r
+      when .ok(frs)
+        @can_frames = frs
+      when .err(_)
+      end
+    when .err(_)
+    end
+    # Pre-warm virtual BMS stream so Live tab displays full charge/discharge waves immediately
+    @live_running = true
+    self.step_live(360)
+    @live_running = false
+  end
+end

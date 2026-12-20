@@ -1,0 +1,425 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Cross-platform read-only file mapping (POSIX mmap/pread, Win32 CreateFileMappingW)
+# and atomic write helpers.
+
+import "std/result"
+import "std/fs" as fs
+import "std/time" as tm
+
+@[cfg(not(windows))]
+extern "C" def os_open(path: Ptr[U8], flags: I32, mode: U32) -> I32 = "open"
+@[cfg(not(windows))]
+extern "C" def os_close(fd: I32) -> I32 = "close"
+@[cfg(not(windows))]
+extern "C" def os_lseek(fd: I32, offset: I64, whence: I32) -> I64 = "lseek"
+@[cfg(not(windows))]
+extern "C" def os_pread(fd: I32, buf: Ptr[U8], count: Usize, offset: I64) -> Isize = "pread"
+@[cfg(not(windows))]
+extern "C" def os_mmap(addr: Ptr[U8]?, length: Usize, prot: I32, flags: I32, fd: I32, offset: I64) -> Ptr[U8]? = "mmap"
+@[cfg(not(windows))]
+extern "C" def os_munmap(addr: Ptr[U8], length: Usize) -> I32 = "munmap"
+
+@[cfg(windows)]
+extern "C" def w_create_file_w(
+    name: Ptr[U16],
+    desired_access: U32,
+    share_mode: U32,
+    sec_attr: Ptr[U8]?,
+    creation_disp: U32,
+    flags_attr: U32,
+    tmpl: Ptr[U8]?
+  ) -> Ptr[U8]? = "CreateFileW"
+@[cfg(windows)]
+extern "C" def w_get_file_size_ex(hfile: Ptr[U8], out_size: Ptr[I64]) -> I32 = "GetFileSizeEx"
+@[cfg(windows)]
+extern "C" def w_create_file_mapping_w(
+    hfile: Ptr[U8],
+    sec_attr: Ptr[U8]?,
+    protect: U32,
+    max_high: U32,
+    max_low: U32,
+    name: Ptr[U16]?
+  ) -> Ptr[U8]? = "CreateFileMappingW"
+@[cfg(windows)]
+extern "C" def w_map_view_of_file(
+    hmap: Ptr[U8],
+    desired_access: U32,
+    off_high: U32,
+    off_low: U32,
+    bytes_to_map: Usize
+  ) -> Ptr[U8]? = "MapViewOfFile"
+@[cfg(windows)]
+extern "C" def w_unmap_view_of_file(addr: Ptr[U8]) -> I32 = "UnmapViewOfFile"
+@[cfg(windows)]
+extern "C" def w_close_handle(h: Ptr[U8]) -> I32 = "CloseHandle"
+@[cfg(windows)]
+extern "C" def w_set_file_pointer_ex(hfile: Ptr[U8], dist: I64, new_pos: Ptr[I64]?, method: U32) -> I32 = "SetFilePointerEx"
+@[cfg(windows)]
+extern "C" def w_read_file(hfile: Ptr[U8], buf: Ptr[U8], to_read: U32, out_read: Ptr[U32], overlapped: Ptr[U8]?) -> I32 = "ReadFile"
+
+@[nogc]
+def utf8_to_utf16_buf(src: Ptr[U8], src_len: Usize, dst: Ptr[U16], dst_cap: Usize) -> Usize
+  if dst_cap == 0
+    return 0
+  end
+  si: Usize = 0
+  di: Usize = 0
+  while si < src_len and di + 1 < dst_cap
+    b0 = src[si].to_u32
+    cp: U32 = 0xFFFD
+    if b0 < 0x80
+      cp = b0
+      si += 1
+    elsif (b0 & 0xE0) == 0xC0 and si + 1 < src_len
+      b1 = src[si + 1].to_u32
+      cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+      si += 2
+    elsif (b0 & 0xF0) == 0xE0 and si + 2 < src_len
+      b1 = src[si + 1].to_u32
+      b2 = src[si + 2].to_u32
+      cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+      si += 3
+    elsif (b0 & 0xF8) == 0xF0 and si + 3 < src_len
+      b1 = src[si + 1].to_u32
+      b2 = src[si + 2].to_u32
+      b3 = src[si + 3].to_u32
+      cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+      si += 4
+    else
+      si += 1
+    end
+    if cp <= 0xFFFF
+      dst[di] = cp.to_u16
+      di += 1
+    else
+      if di + 2 >= dst_cap
+        break
+      end
+      u = cp - 0x10000
+      dst[di] = (0xD800 + (u >> 10)).to_u16
+      dst[di + 1] = (0xDC00 + (u & 0x3FF)).to_u16
+      di += 2
+    end
+  end
+  dst[di] = 0
+  di
+end
+
+# Read-only view backed by OS mmap when enabled or pread/ReadFile fallback.
+class FileView
+  path: String
+  size: U64
+  mapped: Ptr[U8]?
+  mapped_len: Usize
+  fd: I32
+  win_handle: Ptr[U8]?
+  win_map: Ptr[U8]?
+  is_open: Bool
+
+  def initialize(path: String)
+    @path = path
+    @size = 0
+    @mapped = nil
+    @mapped_len = 0
+    @fd = -1
+    @win_handle = nil
+    @win_map = nil
+    @is_open = false
+  end
+
+  def is_mapped() -> Bool
+    @mapped != nil
+  end
+
+  def read_into(offset: U64, dst: Slice[U8]) -> Result[Usize, String]
+    if !@is_open
+      return Result[Usize, String].err("file view is closed")
+    end
+    if offset > @size
+      return Result[Usize, String].err("read offset past end of file")
+    end
+    if dst.len == 0
+      return Result[Usize, String].ok(0)
+    end
+    rem = @size - offset
+    want = dst.len.to_u64
+    if want > rem
+      return Result[Usize, String].err("truncated read past end of file")
+    end
+    n = want.to_usize
+    mp = @mapped
+    if mp != nil
+      base: Ptr[U8] = mp
+      off_sz = offset.to_usize
+      i: Usize = 0
+      while i < n
+        dst[i] = base[off_sz + i]
+        i += 1
+      end
+      return Result[Usize, String].ok(n)
+    end
+    self.read_unmapped(offset, dst, n)
+  end
+
+  @[cfg(not(windows))]
+  def read_unmapped(offset: U64, dst: Slice[U8], n: Usize) -> Result[Usize, String]
+    done: Usize = 0
+    while done < n
+      got = os_pread(@fd, &dst.ptr[done], n - done, (offset + done.to_u64).to_i64)
+      if got <= 0
+        return Result[Usize, String].err("pread failed or unexpected EOF")
+      end
+      done += got.to_usize
+    end
+    Result[Usize, String].ok(n)
+  end
+
+  @[cfg(windows)]
+  def read_unmapped(offset: U64, dst: Slice[U8], n: Usize) -> Result[Usize, String]
+    wh = @win_handle
+    if wh == nil
+      return Result[Usize, String].err("invalid Windows file handle")
+    end
+    h: Ptr[U8] = wh
+    if w_set_file_pointer_ex(h, offset.to_i64, nil, 0) == 0
+      return Result[Usize, String].err("SetFilePointerEx failed")
+    end
+    done: Usize = 0
+    while done < n
+      chunk = n - done
+      if chunk > 1073741824
+        chunk = 1073741824
+      end
+      got: U32 = 0
+      if w_read_file(h, &dst.ptr[done], chunk.to_u32, &got, nil) == 0 or got == 0
+        return Result[Usize, String].err("ReadFile failed or unexpected EOF")
+      end
+      done += got.to_usize
+    end
+    Result[Usize, String].ok(n)
+  end
+
+  def read_range(offset: U64, length: U64) -> Result[Array[U8], String]
+    if !@is_open
+      return Result[Array[U8], String].err("file view is closed")
+    end
+    if offset > @size or length > @size - offset
+      return Result[Array[U8], String].err("read range out of bounds")
+    end
+    out = Array[U8].new()
+    if length == 0
+      return Result[Array[U8], String].ok(out)
+    end
+    n = length.to_usize
+    mp = @mapped
+    if mp != nil
+      base: Ptr[U8] = mp
+      off_sz = offset.to_usize
+      i: Usize = 0
+      while i < n
+        out.push(base[off_sz + i])
+        i += 1
+      end
+      return Result[Array[U8], String].ok(out)
+    end
+    buf = Heap.alloc_slice[U8](n)
+    defer Heap.free_slice(buf)
+    res = self.read_unmapped(offset, buf, n)
+    match res
+    when .err(e)
+      return Result[Array[U8], String].err(e)
+    when .ok(_)
+    end
+    i: Usize = 0
+    while i < n
+      out.push(buf[i])
+      i += 1
+    end
+    Result[Array[U8], String].ok(out)
+  end
+
+  # Zero-copy pointer when file is mmap'd; otherwise caller should use read_into/read_range.
+  def mapped_ptr(offset: U64, length: U64) -> Ptr[U8]?
+    mp = @mapped
+    if mp == nil
+      return nil
+    end
+    if offset > @size or length > @size - offset
+      return nil
+    end
+    base: Ptr[U8] = mp
+    &base[offset.to_usize]
+  end
+
+  @[cfg(not(windows))]
+  def close() -> Void
+    if !@is_open
+      return
+    end
+    mp = @mapped
+    if mp != nil
+      _ = os_munmap(mp, @mapped_len)
+      @mapped = nil
+      @mapped_len = 0
+    end
+    if @fd >= 0
+      _ = os_close(@fd)
+      @fd = -1
+    end
+    @is_open = false
+  end
+
+  @[cfg(windows)]
+  def close() -> Void
+    if !@is_open
+      return
+    end
+    mp = @mapped
+    if mp != nil
+      _ = w_unmap_view_of_file(mp)
+      @mapped = nil
+      @mapped_len = 0
+    end
+    wm = @win_map
+    if wm != nil
+      _ = w_close_handle(wm)
+      @win_map = nil
+    end
+    wh = @win_handle
+    if wh != nil
+      _ = w_close_handle(wh)
+      @win_handle = nil
+    end
+    @is_open = false
+  end
+end
+
+@[cfg(not(windows))]
+def open_file_view(path: String, use_mmap: Bool = true) -> Result[FileView, String]
+  fd = os_open(path.cstr, 0, 0)
+  if fd < 0
+    return Result[FileView, String].err("failed to open file: #{path}")
+  end
+  sz = os_lseek(fd, 0, 2)
+  if sz < 0
+    _ = os_close(fd)
+    return Result[FileView, String].err("failed to stat file size: #{path}")
+  end
+  fv = FileView.new(path)
+  fv.fd = fd
+  fv.size = sz.to_u64
+  fv.is_open = true
+  if use_mmap and sz > 0
+    # PROT_READ = 1, MAP_PRIVATE = 2 (Linux, FreeBSD, macOS)
+    p_opt = os_mmap(nil, sz.to_usize, 1, 2, fd, 0)
+    if p_opt != nil
+      p: Ptr[U8] = p_opt
+      raw = bitcast[U64](p)
+      # MAP_FAILED is (void*)-1
+      if raw != 0xFFFFFFFFFFFFFFFF
+        fv.mapped = p
+        fv.mapped_len = sz.to_usize
+      end
+    end
+  end
+  Result[FileView, String].ok(fv)
+end
+
+@[cfg(windows)]
+def open_file_view(path: String, use_mmap: Bool = true) -> Result[FileView, String]
+  wbuf = StaticArray[U16, 1024].zero()
+  _ = utf8_to_utf16_buf(path.cstr, path.len, &wbuf[0], 1024)
+  # GENERIC_READ = 0x80000000, FILE_SHARE_READ = 1, OPEN_EXISTING = 3, FILE_ATTRIBUTE_NORMAL = 0x80
+  h_opt = w_create_file_w(&wbuf[0], 0x80000000, 1, nil, 3, 0x80, nil)
+  if h_opt == nil
+    return Result[FileView, String].err("failed to open file: #{path}")
+  end
+  h: Ptr[U8] = h_opt
+  if bitcast[U64](h) == 0xFFFFFFFFFFFFFFFF
+    return Result[FileView, String].err("failed to open file: #{path}")
+  end
+  sz: I64 = 0
+  if w_get_file_size_ex(h, &sz) == 0 or sz < 0
+    _ = w_close_handle(h)
+    return Result[FileView, String].err("failed to query file size: #{path}")
+  end
+  fv = FileView.new(path)
+  fv.win_handle = h
+  fv.size = sz.to_u64
+  fv.is_open = true
+  if use_mmap and sz > 0
+    # PAGE_READONLY = 2
+    hm_opt = w_create_file_mapping_w(h, nil, 2, 0, 0, nil)
+    if hm_opt != nil
+      hm: Ptr[U8] = hm_opt
+      # FILE_MAP_READ = 4
+      view_opt = w_map_view_of_file(hm, 4, 0, 0, 0)
+      if view_opt != nil
+        fv.win_map = hm
+        fv.mapped = view_opt
+        fv.mapped_len = sz.to_usize
+      else
+        _ = w_close_handle(hm)
+      end
+    end
+  end
+  Result[FileView, String].ok(fv)
+end
+
+def write_file_atomic(path: String, data: Slice[U8]) -> Result[Bool, String]
+  tmp = "#{path}.shunt_tmp"
+  if !fs.write_bytes(tmp, data)
+    return Result[Bool, String].err("failed to write temporary file: #{tmp}")
+  end
+  if !fs.rename(tmp, path)
+    _ = fs.remove(tmp)
+    return Result[Bool, String].err("failed to rename temporary file to: #{path}")
+  end
+  Result[Bool, String].ok(true)
+end
+
+@[nogc]
+def monotonic_ns() -> I64
+  tm.monotonic_ns()
+end
+
+@[nogc]
+def wall_now_ns() -> I64
+  tm.now_ns()
+end
+
+@[cfg(windows)]
+def is_windows_host() -> Bool
+  true
+end
+
+@[cfg(not(windows))]
+def is_windows_host() -> Bool
+  false
+end
+
+@[cfg(linux)]
+def is_linux_host() -> Bool
+  true
+end
+
+@[cfg(not(linux))]
+def is_linux_host() -> Bool
+  false
+end
+
+def join_path(dir: String, name: String) -> String
+  if dir.len == 0
+    return name
+  end
+  last = dir[dir.len - 1]
+  if last == 47 or last == 92
+    return "#{dir}#{name}"
+  end
+  if is_windows_host()
+    return "#{dir}\\#{name}"
+  end
+  "#{dir}/#{name}"
+end

@@ -1,0 +1,580 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# ASAM MDF4 CCBLOCK conversion evaluator for all 12 standard types (0..11),
+# including a safe recursive-descent algebraic formula parser and depth-limited cc_ref chains.
+
+import "std/result"
+import "std/math" as math
+import "os/platform" as plat
+import "core/binary" as bin
+import "mdf/types" as mt
+import "mdf/blocks" as blk
+
+const cc_max_depth: I32 = 16
+
+def parse_cc_block(fv: plat.FileView, offset: U64, depth: I32 = 0, allow_unfin: Bool = false) -> mt.MdfConversion?
+  if offset == 0 or depth > cc_max_depth
+    return nil
+  end
+  hres = blk.read_block_header(fv, offset, allow_unfin)
+  match hres
+  when .err(_)
+    return nil
+  when .ok(bh)
+    if bh.id != mt.sig_cc
+      return nil
+    end
+    lres = blk.read_block_links(fv, bh)
+    dres = fv.read_range(bh.data_offset, bh.data_len)
+    links = Array[U64].new()
+    data = Array[U8].new()
+    match lres
+    when .ok(ls)
+      links = ls
+    when .err(_)
+      return nil
+    end
+    match dres
+    when .ok(ds)
+      data = ds
+    when .err(_)
+      return nil
+    end
+    sl = data.as_slice
+    if sl.len < 24
+      return nil
+    end
+    cc = mt.MdfConversion.new()
+    cc.offset = offset
+    tx_name = blk.read_tx_or_md(fv, blk.link_at(links, 0), allow_unfin)
+    tx_unit = blk.read_tx_or_md(fv, blk.link_at(links, 1), allow_unfin)
+    tx_comm = blk.read_tx_or_md(fv, blk.link_at(links, 2), allow_unfin)
+    cc.name = tx_name.text
+    cc.unit = tx_unit.text
+    cc.comment = tx_comm.text
+    # Link 3 is cc_cc_inverse (skip for forward evaluation); links 4.. are cc_ref
+    cc.cc_type = sl[0]
+    cc.precision = sl[1]
+    cc.flags = bin.get_u16_le(sl, 2)
+    cc.ref_count = bin.get_u16_le(sl, 4)
+    cc.val_count = bin.get_u16_le(sl, 6)
+    cc.phy_range_min = bin.get_f64_le(sl, 8)
+    cc.phy_range_max = bin.get_f64_le(sl, 16)
+    vi: Usize = 0
+    while vi < cc.val_count.to_usize
+      voff = 24 + vi * 8
+      if voff + 8 <= sl.len
+        cc.vals.push(bin.get_f64_le(sl, voff))
+      end
+      vi += 1
+    end
+    ri: Usize = 0
+    while ri < cc.ref_count.to_usize
+      roff = blk.link_at(links, 4 + ri)
+      cc.ref_offsets.push(roff)
+      if cc.cc_type == mt.mdf_cc_algebraic and ri == 0 and roff != 0
+        fres = blk.read_tx_or_md(fv, roff, allow_unfin)
+        cc.formula = fres.text
+        cc.ref_texts.push(fres.text)
+        cc.ref_convs.push(nil)
+      elsif roff != 0
+        rh = blk.read_block_header(fv, roff, allow_unfin)
+        match rh
+        when .ok(rbh)
+          if rbh.id == mt.sig_cc
+            nested = parse_cc_block(fv, roff, depth + 1, allow_unfin)
+            cc.ref_texts.push("")
+            cc.ref_convs.push(nested)
+          else
+            tr = blk.read_tx_or_md(fv, roff, allow_unfin)
+            cc.ref_texts.push(tr.text)
+            cc.ref_convs.push(nil)
+          end
+        when .err(_)
+          cc.ref_texts.push("")
+          cc.ref_convs.push(nil)
+        end
+      else
+        cc.ref_texts.push("")
+        cc.ref_convs.push(nil)
+      end
+      ri += 1
+    end
+    return cc
+  end
+  nil
+end
+
+# Safe recursive-descent evaluator for MDF4 algebraic formulas (CC type 3).
+class ExprParser
+  src: String
+  pos: Usize
+  x_val: F64
+  ok: Bool
+
+  def initialize(src: String, x_val: F64)
+    @src = src
+    @pos = 0
+    @x_val = x_val
+    @ok = true
+  end
+
+  def skip_ws() -> Void
+    while @pos < @src.len
+      c = @src[@pos]
+      if c == 32 or c == 9 or c == 10 or c == 13
+        @pos += 1
+      else
+        break
+      end
+    end
+  end
+
+  def peek() -> U8
+    self.skip_ws()
+    if @pos < @src.len
+      return @src[@pos]
+    end
+    0
+  end
+
+  def parse_expr() -> F64
+    v = self.parse_term()
+    while @ok
+      c = self.peek()
+      if c == 43
+        @pos += 1
+        v = v + self.parse_term()
+      elsif c == 45
+        @pos += 1
+        v = v - self.parse_term()
+      else
+        break
+      end
+    end
+    v
+  end
+
+  def parse_term() -> F64
+    v = self.parse_power()
+    while @ok
+      c = self.peek()
+      if c == 42
+        @pos += 1
+        v = v * self.parse_power()
+      elsif c == 47
+        @pos += 1
+        d = self.parse_power()
+        if d == 0.0
+          return math.f64_nan()
+        end
+        v = v / d
+      else
+        break
+      end
+    end
+    v
+  end
+
+  def parse_power() -> F64
+    base = self.parse_unary()
+    if @ok and self.peek() == 94
+      @pos += 1
+      exp = self.parse_power()
+      return math.pow_f64(base, exp)
+    end
+    base
+  end
+
+  def parse_unary() -> F64
+    c = self.peek()
+    if c == 43
+      @pos += 1
+      return self.parse_unary()
+    elsif c == 45
+      @pos += 1
+      return 0.0 - self.parse_unary()
+    end
+    self.parse_primary()
+  end
+
+  def parse_ident() -> String
+    self.skip_ws()
+    start = @pos
+    while @pos < @src.len
+      c = @src[@pos]
+      is_alpha = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+      is_digit = c >= 48 and c <= 57
+      if is_alpha or is_digit
+        @pos += 1
+      else
+        break
+      end
+    end
+    @src.slice(start, @pos).to_string
+  end
+
+  def parse_number() -> F64
+    self.skip_ws()
+    val: F64 = 0.0
+    digits = false
+    while @pos < @src.len and @src[@pos] >= 48 and @src[@pos] <= 57
+      val = val * 10.0 + (@src[@pos] - 48).to_f64
+      @pos += 1
+      digits = true
+    end
+    if @pos < @src.len and @src[@pos] == 46
+      @pos += 1
+      place: F64 = 0.1
+      while @pos < @src.len and @src[@pos] >= 48 and @src[@pos] <= 57
+        val = val + (@src[@pos] - 48).to_f64 * place
+        place = place * 0.1
+        @pos += 1
+        digits = true
+      end
+    end
+    if @pos < @src.len and (@src[@pos] == 101 or @src[@pos] == 69)
+      @pos += 1
+      neg_e = false
+      if @pos < @src.len and (@src[@pos] == 43 or @src[@pos] == 45)
+        neg_e = @src[@pos] == 45
+        @pos += 1
+      end
+      exp_i: I64 = 0
+      while @pos < @src.len and @src[@pos] >= 48 and @src[@pos] <= 57
+        exp_i = exp_i * 10 + (@src[@pos] - 48).to_i64
+        @pos += 1
+      end
+      if neg_e
+        exp_i = 0 - exp_i
+      end
+      val = val * math.pow_f64(10.0, exp_i.to_f64)
+    end
+    if !digits
+      @ok = false
+      return math.f64_nan()
+    end
+    val
+  end
+
+  def eval_func(name: String, a: F64, has_b: Bool, b: F64) -> F64
+    if name == "sin"
+      return math.sin_f64(a)
+    elsif name == "cos"
+      return math.cos_f64(a)
+    elsif name == "tan"
+      return math.tan_f64(a)
+    elsif name == "asin"
+      return math.asin_f64(a)
+    elsif name == "acos"
+      return math.acos_f64(a)
+    elsif name == "atan"
+      return math.atan_f64(a)
+    elsif name == "exp"
+      return math.exp_f64(a)
+    elsif name == "ln"
+      return math.ln_f64(a)
+    elsif name == "log" or name == "log10"
+      return math.ln_f64(a) / math.ln_f64(10.0)
+    elsif name == "sqrt"
+      return math.sqrt_f64(a)
+    elsif name == "abs"
+      return math.abs_f64(a)
+    elsif name == "floor"
+      return math.floor_f64(a)
+    elsif name == "ceil"
+      return math.ceil_f64(a)
+    elsif name == "min" and has_b
+      return math.min_f64(a, b)
+    elsif name == "max" and has_b
+      return math.max_f64(a, b)
+    elsif name == "pow" and has_b
+      return math.pow_f64(a, b)
+    end
+    @ok = false
+    math.f64_nan()
+  end
+
+  def parse_primary() -> F64
+    c = self.peek()
+    if c == 40
+      @pos += 1
+      v = self.parse_expr()
+      if self.peek() == 41
+        @pos += 1
+      else
+        @ok = false
+      end
+      return v
+    end
+    if (c >= 48 and c <= 57) or c == 46
+      return self.parse_number()
+    end
+    if (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+      id = self.parse_ident()
+      if id == "X" or id == "x" or id == "X1"
+        return @x_val
+      elsif id == "pi" or id == "PI"
+        return 3.14159265358979323846
+      elsif id == "e" or id == "E"
+        return 2.71828182845904523536
+      end
+      if self.peek() == 40
+        @pos += 1
+        a = self.parse_expr()
+        has_b = false
+        b = 0.0
+        if self.peek() == 44
+          @pos += 1
+          has_b = true
+          b = self.parse_expr()
+        end
+        if self.peek() == 41
+          @pos += 1
+        else
+          @ok = false
+          return math.f64_nan()
+        end
+        return self.eval_func(id, a, has_b, b)
+      end
+    end
+    @ok = false
+    math.f64_nan()
+  end
+end
+
+def eval_algebraic(formula: String, x: F64) -> F64
+  p = ExprParser.new(formula, x)
+  v = p.parse_expr()
+  if !p.ok
+    return math.f64_nan()
+  end
+  v
+end
+
+def apply_cc_numeric(cc_opt: mt.MdfConversion?, raw: F64, depth: I32 = 0) -> F64
+  if cc_opt == nil or depth > cc_max_depth
+    return raw
+  end
+  cc = cc_opt
+  ct = cc.cc_type
+  if ct == mt.mdf_cc_identity
+    return raw
+  elsif ct == mt.mdf_cc_linear
+    if cc.vals.len >= 2
+      return cc.vals[0] + cc.vals[1] * raw
+    end
+    return raw
+  elsif ct == mt.mdf_cc_rational
+    if cc.vals.len >= 6
+      p1 = cc.vals[0]
+      p2 = cc.vals[1]
+      p3 = cc.vals[2]
+      p4 = cc.vals[3]
+      p5 = cc.vals[4]
+      p6 = cc.vals[5]
+      num = p1 * raw * raw + p2 * raw + p3
+      den = p4 * raw * raw + p5 * raw + p6
+      if den == 0.0
+        return math.f64_nan()
+      end
+      return num / den
+    end
+    return raw
+  elsif ct == mt.mdf_cc_algebraic
+    if cc.formula.len > 0
+      return eval_algebraic(cc.formula, raw)
+    end
+    return raw
+  elsif ct == mt.mdf_cc_tab_interp
+    pairs = cc.vals.len / 2
+    if pairs == 0
+      return raw
+    end
+    if raw <= cc.vals[0]
+      return cc.vals[1]
+    end
+    i: Usize = 0
+    while i + 1 < pairs
+      k0 = cc.vals[i * 2]
+      v0 = cc.vals[i * 2 + 1]
+      k1 = cc.vals[(i + 1) * 2]
+      v1 = cc.vals[(i + 1) * 2 + 1]
+      if raw <= k1
+        dk = k1 - k0
+        if dk == 0.0
+          return v0
+        end
+        return v0 + (v1 - v0) * ((raw - k0) / dk)
+      end
+      i += 1
+    end
+    return cc.vals[(pairs - 1) * 2 + 1]
+  elsif ct == mt.mdf_cc_tab_no_interp
+    pairs = cc.vals.len / 2
+    if pairs == 0
+      return raw
+    end
+    best_i: Usize = 0
+    best_d = math.abs_f64(raw - cc.vals[0])
+    i: Usize = 1
+    while i < pairs
+      d = math.abs_f64(raw - cc.vals[i * 2])
+      if d < best_d
+        best_d = d
+        best_i = i
+      end
+      i += 1
+    end
+    return cc.vals[best_i * 2 + 1]
+  elsif ct == mt.mdf_cc_range_to_val
+    ranges = cc.vals.len / 3
+    i: Usize = 0
+    while i < ranges
+      kmin = cc.vals[i * 3]
+      kmax = cc.vals[i * 3 + 1]
+      v = cc.vals[i * 3 + 2]
+      if raw >= kmin and raw < kmax
+        return v
+      end
+      i += 1
+    end
+    if cc.vals.len > ranges * 3
+      return cc.vals[ranges * 3]
+    end
+    return raw
+  elsif ct == mt.mdf_cc_val_to_text
+    # Scale conversion: if matched ref points to nested CC, apply it; else return raw.
+    i: Usize = 0
+    while i < cc.vals.len and i < cc.ref_convs.len
+      if raw == cc.vals[i]
+        nested = cc.ref_convs[i]
+        if nested != nil
+          return apply_cc_numeric(nested, raw, depth + 1)
+        end
+        return raw
+      end
+      i += 1
+    end
+    if cc.ref_convs.len > cc.vals.len
+      def_cc = cc.ref_convs[cc.vals.len]
+      if def_cc != nil
+        return apply_cc_numeric(def_cc, raw, depth + 1)
+      end
+    end
+    return raw
+  elsif ct == mt.mdf_cc_range_to_text
+    ranges = cc.vals.len / 2
+    i: Usize = 0
+    while i < ranges and i < cc.ref_convs.len
+      if raw >= cc.vals[i * 2] and raw <= cc.vals[i * 2 + 1]
+        nested = cc.ref_convs[i]
+        if nested != nil
+          return apply_cc_numeric(nested, raw, depth + 1)
+        end
+        return raw
+      end
+      i += 1
+    end
+    return raw
+  end
+  raw
+end
+
+def apply_cc_text(cc_opt: mt.MdfConversion?, raw: F64, depth: I32 = 0) -> String
+  if cc_opt == nil or depth > cc_max_depth
+    return ""
+  end
+  cc = cc_opt
+  ct = cc.cc_type
+  if ct == mt.mdf_cc_val_to_text
+    i: Usize = 0
+    while i < cc.vals.len and i < cc.ref_texts.len
+      if raw == cc.vals[i]
+        nested = cc.ref_convs[i]
+        if nested != nil
+          return apply_cc_text(nested, raw, depth + 1)
+        end
+        return cc.ref_texts[i]
+      end
+      i += 1
+    end
+    if cc.ref_texts.len > cc.vals.len
+      return cc.ref_texts[cc.vals.len]
+    end
+  elsif ct == mt.mdf_cc_range_to_text
+    ranges = cc.vals.len / 2
+    i: Usize = 0
+    while i < ranges and i < cc.ref_texts.len
+      if raw >= cc.vals[i * 2] and raw <= cc.vals[i * 2 + 1]
+        nested = cc.ref_convs[i]
+        if nested != nil
+          return apply_cc_text(nested, raw, depth + 1)
+        end
+        return cc.ref_texts[i]
+      end
+      i += 1
+    end
+    if cc.ref_texts.len > ranges
+      return cc.ref_texts[ranges]
+    end
+  elsif ct == mt.mdf_cc_bitfield_text
+    bits = raw.to_u64
+    out = ""
+    i: Usize = 0
+    while i < cc.vals.len and i < cc.ref_texts.len
+      mask = bitcast[U64](cc.vals[i].to_i64)
+      if (bits & mask) != 0
+        if out.len > 0
+          out = "#{out}|#{cc.ref_texts[i]}"
+        else
+          out = cc.ref_texts[i]
+        end
+      end
+      i += 1
+    end
+    return out
+  end
+  ""
+end
+
+def apply_cc_text_to_val(cc_opt: mt.MdfConversion?, s: String) -> F64
+  if cc_opt == nil
+    return math.f64_nan()
+  end
+  cc = cc_opt
+  if cc.cc_type == mt.mdf_cc_text_to_val
+    i: Usize = 0
+    while i < cc.ref_texts.len and i < cc.vals.len
+      if cc.ref_texts[i] == s
+        return cc.vals[i]
+      end
+      i += 1
+    end
+    if cc.vals.len > cc.ref_texts.len
+      return cc.vals[cc.ref_texts.len]
+    end
+  end
+  math.f64_nan()
+end
+
+def apply_cc_text_to_text(cc_opt: mt.MdfConversion?, s: String) -> String
+  if cc_opt == nil
+    return s
+  end
+  cc = cc_opt
+  if cc.cc_type == mt.mdf_cc_text_to_text
+    i: Usize = 0
+    while i + 1 < cc.ref_texts.len
+      if cc.ref_texts[i] == s
+        return cc.ref_texts[i + 1]
+      end
+      i += 2
+    end
+    if (cc.ref_texts.len & 1) == 1
+      return cc.ref_texts[cc.ref_texts.len - 1]
+    end
+  end
+  s
+end

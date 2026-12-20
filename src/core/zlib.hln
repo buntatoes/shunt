@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# RFC 1950 zlib stream wrapper over std/compress/flate and std/hash/adler32.
+
+import "std/result"
+import "std/compress/flate" as flate
+import "std/hash/adler32" as adler
+import "core/binary" as bin
+
+const zlib_default_max_bytes: Usize = 268435456
+
+def decompress_max(src: Slice[U8], max_bytes: Usize = zlib_default_max_bytes) -> Result[Array[U8], String]
+  if src.len < 6
+    return Result[Array[U8], String].err("zlib stream too short")
+  end
+  cmf = src[0].to_u32
+  flg = src[1].to_u32
+  # Method 8 = DEFLATE, CINFO <= 7 (32 KiB window)
+  if (cmf & 0x0F) != 8
+    return Result[Array[U8], String].err("unsupported zlib compression method")
+  end
+  if (cmf >> 4) > 7
+    return Result[Array[U8], String].err("invalid zlib window size")
+  end
+  if ((cmf * 256 + flg) % 31) != 0
+    return Result[Array[U8], String].err("invalid zlib header check")
+  end
+  # FDICT preset dictionary is not used in MDF4 DZ blocks.
+  if (flg & 0x20) != 0
+    return Result[Array[U8], String].err("zlib preset dictionary not supported")
+  end
+  raw_deflate = src.slice(2, src.len - 4)
+  res = flate.decompress_slice_max(raw_deflate, max_bytes)
+  out = Array[U8].new()
+  match res
+  when .err(e)
+    return Result[Array[U8], String].err(e)
+  when .ok(arr)
+    out = arr
+  end
+  expected = bin.get_u32_be(src, src.len - 4)
+  actual = adler.checksum(out.as_slice)
+  if expected != actual
+    return Result[Array[U8], String].err("zlib Adler-32 checksum mismatch")
+  end
+  Result[Array[U8], String].ok(out)
+end
+
+def compress(src: Slice[U8]) -> Array[U8]
+  deflated = flate.compress_fixed(src)
+  chk = adler.checksum(src)
+  out = Array[U8].new()
+  # CMF=0x78 (DEFLATE, 32 KiB window), FLG=0x9C (default compression, FCHECK valid)
+  out.push(0x78)
+  out.push(0x9C)
+  i: Usize = 0
+  while i < deflated.len
+    out.push(deflated[i])
+    i += 1
+  end
+  bin.push_u32_be(out, chk)
+  out
+end

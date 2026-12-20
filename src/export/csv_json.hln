@@ -1,0 +1,240 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# RFC 4180 CSV and JSON / NDJSON exporters for signals, MDF4 metadata, and battery cycles.
+
+import "std/result"
+import "std/math" as math
+import "os/platform" as plat
+import "core/binary" as bin
+import "core/signal" as sig
+import "battery/cycles" as cyc
+
+def format_f64_6(v: F64) -> String
+  if !math.is_finite_f64(v)
+    if v != v
+      return ""
+    elsif v < 0.0
+      return "-inf"
+    end
+    return "inf"
+  end
+  neg = v < 0.0
+  av = v
+  if neg
+    av = 0.0 - av
+  end
+  if av > 900000000000.0
+    return "#{v.to_i64}"
+  end
+  scaled = (av * 1000000.0 + 0.5).to_i64
+  whole = scaled / 1000000
+  frac = scaled % 1000000
+  pfx = ""
+  if neg and scaled > 0
+    pfx = "-"
+  end
+  fstr = "#{frac}"
+  while fstr.len < 6
+    fstr = "0#{fstr}"
+  end
+  # Trim trailing zeros cleanly while keeping at least one digit if fraction != 0
+  end_i = fstr.len
+  while end_i > 0 and fstr[end_i - 1] == 48
+    end_i -= 1
+  end
+  if end_i == 0
+    return "#{pfx}#{whole}"
+  end
+  "#{pfx}#{whole}.#{fstr.slice(0, end_i).to_string}"
+end
+
+def csv_escape(s: String) -> String
+  need_quote = false
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c == 44 or c == 34 or c == 10 or c == 13
+      need_quote = true
+      break
+    end
+    i += 1
+  end
+  if !need_quote
+    return s
+  end
+  out = Array[U8].new()
+  out.push(34)
+  k: Usize = 0
+  while k < s.len
+    c = s[k]
+    if c == 34
+      out.push(34)
+      out.push(34)
+    else
+      out.push(c)
+    end
+    k += 1
+  end
+  out.push(34)
+  out.as_slice.to_string
+end
+
+def json_escape(s: String) -> String
+  out = Array[U8].new()
+  out.push(34)
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c == 34
+      out.push(92)
+      out.push(34)
+    elsif c == 92
+      out.push(92)
+      out.push(92)
+    elsif c == 10
+      out.push(92)
+      out.push(110)
+    elsif c == 13
+      out.push(92)
+      out.push(114)
+    elsif c == 9
+      out.push(92)
+      out.push(116)
+    else
+      out.push(c)
+    end
+    i += 1
+  end
+  out.push(34)
+  out.as_slice.to_string
+end
+
+def export_csv(
+    path: String,
+    series_list: Array[sig.SignalSeries],
+    include_units_row: Bool = true,
+    resample_hz: F64 = 0.0,
+    t_lo: F64 = 0.0,
+    t_hi: F64 = 0.0,
+    use_window: Bool = false
+  ) -> Result[Bool, String]
+  if series_list.len == 0
+    return Result[Bool, String].err("no channels to export to CSV")
+  end
+  out = Array[U8].new()
+  # Header row
+  bin.push_str_bytes(out, "t_s")
+  ci: Usize = 0
+  while ci < series_list.len
+    out.push(44)
+    bin.push_str_bytes(out, csv_escape(series_list[ci].name))
+    ci += 1
+  end
+  out.push(10)
+  if include_units_row
+    bin.push_str_bytes(out, "s")
+    ci = 0
+    while ci < series_list.len
+      out.push(44)
+      bin.push_str_bytes(out, csv_escape(series_list[ci].unit))
+      ci += 1
+    end
+    out.push(10)
+  end
+
+  if resample_hz > 0.0
+    t_start = series_list[0].times_s[0]
+    t_end = series_list[0].times_s[series_list[0].len() - 1]
+    if use_window
+      t_start = t_lo
+      t_end = t_hi
+    end
+    dt = 1.0 / resample_hz
+    t = t_start
+    while t <= t_end + dt * 0.0001
+      bin.push_str_bytes(out, format_f64_6(t))
+      ci = 0
+      while ci < series_list.len
+        out.push(44)
+        bin.push_str_bytes(out, format_f64_6(series_list[ci].value_at(t)))
+        ci += 1
+      end
+      out.push(10)
+      t += dt
+    end
+  else
+    ref = series_list[0]
+    ri: Usize = 0
+    while ri < ref.len()
+      t = ref.times_s[ri]
+      if !use_window or (t >= t_lo and t <= t_hi)
+        bin.push_str_bytes(out, format_f64_6(t))
+        ci = 0
+        while ci < series_list.len
+          out.push(44)
+          s = series_list[ci]
+          val = 0.0
+          if ri < s.len() and s.times_s[ri] == t
+            if ri < s.invalid.len and s.invalid[ri]
+              val = math.f64_nan()
+            else
+              val = s.values[ri]
+            end
+          else
+            val = s.value_at(t)
+          end
+          bin.push_str_bytes(out, format_f64_6(val))
+          ci += 1
+        end
+        out.push(10)
+      end
+      ri += 1
+    end
+  end
+  plat.write_file_atomic(path, out.as_slice)
+end
+
+def json_num_or_null(v: F64) -> String
+  if !math.is_finite_f64(v)
+    return "null"
+  end
+  format_f64_6(v)
+end
+
+def export_json_summary(
+    path: String,
+    source_name: String,
+    mdf_version: U16,
+    series_list: Array[sig.SignalSeries],
+    cycles: Array[cyc.CycleSummary]
+  ) -> Result[Bool, String]
+  out = Array[U8].new()
+  bin.push_str_bytes(out, "{\n  \"source\": #{json_escape(source_name)},\n")
+  bin.push_str_bytes(out, "  \"mdf_version\": #{mdf_version},\n")
+  bin.push_str_bytes(out, "  \"channels\": [\n")
+  i: Usize = 0
+  while i < series_list.len
+    s = series_list[i]
+    st = s.stats()
+    comma = ","
+    if i + 1 == series_list.len
+      comma = ""
+    end
+    bin.push_str_bytes(out, "    {\"name\": #{json_escape(s.name)}, \"unit\": #{json_escape(s.unit)}, \"count\": #{st.count}, \"nulls\": #{st.null_count}, \"min\": #{json_num_or_null(st.min_v)}, \"max\": #{json_num_or_null(st.max_v)}, \"mean\": #{json_num_or_null(st.mean_v)}, \"rms\": #{json_num_or_null(st.rms_v)}}#{comma}\n")
+    i += 1
+  end
+  bin.push_str_bytes(out, "  ],\n  \"cycles\": [\n")
+  ci: Usize = 0
+  while ci < cycles.len
+    c = cycles[ci]
+    comma = ","
+    if ci + 1 == cycles.len
+      comma = ""
+    end
+    bin.push_str_bytes(out, "    {\"index\": #{c.index}, \"phase\": #{json_escape(cyc.cycle_phase_name(c.phase))}, \"t_start_s\": #{format_f64_6(c.t_start_s)}, \"t_end_s\": #{format_f64_6(c.t_end_s)}, \"duration_s\": #{format_f64_6(c.duration_s)}, \"ah\": #{format_f64_6(c.ah_delta)}, \"wh\": #{format_f64_6(c.wh_delta)}, \"peak_c\": #{format_f64_6(c.peak_c_rate)}}#{comma}\n")
+    ci += 1
+  end
+  bin.push_str_bytes(out, "  ]\n}\n")
+  plat.write_file_atomic(path, out.as_slice)
+end

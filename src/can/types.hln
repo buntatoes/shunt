@@ -1,0 +1,104 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Unified CAN 2.0 / CAN-FD frame model shared by MDF4 bus extraction, DBC decoding,
+# SocketCAN capture, virtual replay, and GUI trace views.
+
+const can_flag_ext: U8 = 1
+const can_flag_rtr: U8 = 2
+const can_flag_err: U8 = 4
+const can_flag_fd: U8 = 8
+const can_flag_brs: U8 = 16
+const can_flag_esi: U8 = 32
+const can_flag_tx: U8 = 64
+
+struct CanFrame
+  timestamp_ns: I64
+  can_id: U32
+  bus: U16
+  dlc: U8
+  len: U8
+  flags: U8
+  data: StaticArray[U8, 64]
+end
+
+@[nogc]
+def can_frame_empty() -> CanFrame
+  CanFrame.new(0, 0, 0, 0, 0, 0, StaticArray[U8, 64].zero())
+end
+
+@[nogc]
+def can_dlc_to_len(dlc: U8, is_fd: Bool) -> U8
+  if !is_fd
+    if dlc > 8
+      return 8
+    end
+    return dlc
+  end
+  if dlc <= 8
+    return dlc
+  elsif dlc == 9
+    return 12
+  elsif dlc == 10
+    return 16
+  elsif dlc == 11
+    return 20
+  elsif dlc == 12
+    return 24
+  elsif dlc == 13
+    return 32
+  elsif dlc == 14
+    return 48
+  end
+  64
+end
+
+@[nogc]
+def can_len_to_dlc(length: U8, is_fd: Bool) -> U8
+  if !is_fd
+    if length > 8
+      return 8
+    end
+    return length
+  end
+  if length <= 8
+    return length
+  elsif length <= 12
+    return 9
+  elsif length <= 16
+    return 10
+  elsif length <= 20
+    return 11
+  elsif length <= 24
+    return 12
+  elsif length <= 32
+    return 13
+  elsif length <= 48
+    return 14
+  end
+  15
+end
+
+def can_frame_is_ext(f: CanFrame) -> Bool
+  (f.flags & can_flag_ext) != 0
+end
+
+def can_frame_is_fd(f: CanFrame) -> Bool
+  (f.flags & can_flag_fd) != 0
+end
+
+def can_frame_is_brs(f: CanFrame) -> Bool
+  (f.flags & can_flag_brs) != 0
+end
+
+def can_frame_is_rtr(f: CanFrame) -> Bool
+  (f.flags & can_flag_rtr) != 0
+end
+
+def can_frame_is_err(f: CanFrame) -> Bool
+  (f.flags & can_flag_err) != 0
+end
+
+def can_frame_is_tx(f: CanFrame) -> Bool
+  (f.flags & can_flag_tx) != 0
+end

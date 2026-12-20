@@ -1,0 +1,382 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Custom high-performance multi-axis waveform canvas with min-max bucket decimation,
+# cycle/event overlays, pan/zoom, hover crosshair, and draggable A/B cursors.
+
+import "std/math" as math
+import "hlgraphics/color" as col
+import "hlgraphics/canvas" as cv
+import "hlgui/src/ui" as ui
+import "core/decimate" as dec
+import "core/signal" as sig
+import "battery/cycles" as cyc
+import "ui/theme" as th
+import "ui/state" as st_mod
+
+def draw_dashed_vline(c: Ptr[cv.Canvas], x: I32, y0: I32, y1: I32, clr: col.Color, dash: I32 = 5, gap: I32 = 4) -> Void
+  y = y0
+  while y < y1
+    ye = y + dash
+    if ye > y1
+      ye = y1
+    end
+    cv.canvas_fill_rect(c, cv.Rect.new(x, y, 1, ye - y), clr)
+    y = ye + gap
+  end
+end
+
+def time_to_x(t: F64, t_min: F64, t_max: F64, px: I32, pw: I32) -> I32
+  if t_max <= t_min or pw <= 0
+    return px
+  end
+  frac = (t - t_min) / (t_max - t_min)
+  px + (frac * pw.to_f64).to_i32
+end
+
+def x_to_time(x: I32, t_min: F64, t_max: F64, px: I32, pw: I32) -> F64
+  if pw <= 0
+    return t_min
+  end
+  frac = (x - px).to_f64 / pw.to_f64
+  t_min + frac * (t_max - t_min)
+end
+
+def val_to_y(v: F64, v_min: F64, v_max: F64, py: I32, ph: I32) -> I32
+  if v_max <= v_min or ph <= 0
+    return py + ph / 2
+  end
+  frac = (v - v_min) / (v_max - v_min)
+  py + ph - (frac * ph.to_f64).to_i32
+end
+
+def draw_waveform_tab(u: ui.Ui, app: st_mod.AppState, height: I32) -> Void
+  # Toolbar row for plot controls
+  u.hstack(28, 6) do |row|
+    if row.button("Fit [R]")
+      app.reset_zoom()
+    end
+    mode_lbl = "Stack"
+    if app.stacked_mode
+      mode_lbl = "Overlay"
+    end
+    if row.button(mode_lbl)
+      app.stacked_mode = !app.stacked_mode
+    end
+    app.show_cycles = row.checkbox("Cycles", app.show_cycles)
+    app.show_events = row.checkbox("Events", app.show_events)
+    if row.button("Zoom +")
+      mid = 0.5 * (app.view_t_min + app.view_t_max)
+      half = 0.35 * (app.view_t_max - app.view_t_min)
+      app.view_t_min = mid - half
+      app.view_t_max = mid + half
+    end
+    if row.button("Zoom -")
+      mid = 0.5 * (app.view_t_min + app.view_t_max)
+      half = 0.7 * (app.view_t_max - app.view_t_min)
+      app.view_t_min = mid - half
+      app.view_t_max = mid + half
+    end
+    dt = math.abs_f64(app.cursor_b_s - app.cursor_a_s)
+    inv_dt = 0.0
+    if dt > 0.000001
+      inv_dt = 1.0 / dt
+    end
+    row.badge("dt=#{th.fmt_f64(dt, 2)}s (#{th.fmt_f64(inv_dt, 2)}Hz)", u.theme.accent)
+  end
+
+  plot_h = height - 196
+  if plot_h < 200
+    plot_h = 200
+  end
+  vp = u.viewport_box(0, plot_h)
+  c = &u.canvas
+  cv.canvas_fill_rounded_rect(c, vp, 8, u.theme.input_bg, 1, u.theme.panel_border)
+
+  # Inner plot area (leave room for Y ticks on left, event labels on top & X ticks on bottom)
+  pad_l: I32 = 58
+  pad_r: I32 = 34
+  pad_t: I32 = 32
+  pad_b: I32 = 24
+  px = vp.x + pad_l
+  py = vp.y + pad_t
+  pw = vp.w - pad_l - pad_r
+  ph = vp.h - pad_t - pad_b
+  if pw < 32 or ph < 32
+    return
+  end
+
+  # Pointer interactions: cursor drag, pan, wheel zoom
+  inp = u.input
+  in_plot = inp.mouse_x >= px and inp.mouse_x <= px + pw and inp.mouse_y >= py - 18 and inp.mouse_y <= py + ph
+  ax = time_to_x(app.cursor_a_s, app.view_t_min, app.view_t_max, px, pw)
+  bx = time_to_x(app.cursor_b_s, app.view_t_min, app.view_t_max, px, pw)
+  if in_plot and inp.mouse_pressed
+    if inp.mouse_x >= ax - 8 and inp.mouse_x <= ax + 8
+      app.dragging_cursor = 1
+    elsif inp.mouse_x >= bx - 8 and inp.mouse_x <= bx + 8
+      app.dragging_cursor = 2
+    else
+      app.panning = true
+      app.pan_start_x = inp.mouse_x
+      app.pan_start_t_min = app.view_t_min
+      app.pan_start_t_max = app.view_t_max
+    end
+  end
+  if !inp.mouse_down
+    app.dragging_cursor = 0
+    app.panning = false
+  end
+  if app.dragging_cursor == 1
+    t = x_to_time(inp.mouse_x, app.view_t_min, app.view_t_max, px, pw)
+    if t < app.full_t_min
+      t = app.full_t_min
+    end
+    if t > app.full_t_max
+      t = app.full_t_max
+    end
+    app.cursor_a_s = t
+  elsif app.dragging_cursor == 2
+    t = x_to_time(inp.mouse_x, app.view_t_min, app.view_t_max, px, pw)
+    if t < app.full_t_min
+      t = app.full_t_min
+    end
+    if t > app.full_t_max
+      t = app.full_t_max
+    end
+    app.cursor_b_s = t
+  elsif app.panning
+    dx = inp.mouse_x - app.pan_start_x
+    span = app.pan_start_t_max - app.pan_start_t_min
+    dt_pan = (dx.to_f64 / pw.to_f64) * span
+    app.view_t_min = app.pan_start_t_min - dt_pan
+    app.view_t_max = app.pan_start_t_max - dt_pan
+  end
+  if in_plot and inp.scroll_y != 0
+    anchor = x_to_time(inp.mouse_x, app.view_t_min, app.view_t_max, px, pw)
+    factor = 0.8
+    if inp.scroll_y > 0
+      factor = 1.25
+    end
+    app.view_t_min = anchor - (anchor - app.view_t_min) * factor
+    app.view_t_max = anchor + (app.view_t_max - anchor) * factor
+    if app.view_t_max - app.view_t_min < 0.01
+      app.view_t_max = app.view_t_min + 0.01
+    end
+  end
+
+  cv.canvas_push_clip(c, cv.Rect.new(px, py - 28, pw + 24, ph + 28))
+
+  # 1. Cycle phase shading bands
+  if app.show_cycles and app.cycles.len > 0
+    ci: Usize = 0
+    while ci < app.cycles.len
+      cy = app.cycles[ci]
+      x0 = time_to_x(cy.t_start_s, app.view_t_min, app.view_t_max, px, pw)
+      x1 = time_to_x(cy.t_end_s, app.view_t_min, app.view_t_max, px, pw)
+      if x1 > px and x0 < px + pw
+        if x0 < px
+          x0 = px
+        end
+        if x1 > px + pw
+          x1 = px + pw
+        end
+        tint = col.rgba(52, 211, 153, 22)
+        if cy.phase == cyc.CyclePhase.charge_cv
+          tint = col.rgba(56, 189, 248, 22)
+        elsif cy.phase == cyc.CyclePhase.discharge
+          tint = col.rgba(248, 113, 113, 24)
+        elsif cy.phase == cyc.CyclePhase.rest
+          tint = col.rgba(148, 163, 184, 14)
+        end
+        cv.canvas_fill_rect(c, cv.Rect.new(x0, py, x1 - x0, ph), tint)
+      end
+      ci += 1
+    end
+  end
+
+  # 2. Gridlines
+  grid_col = col.color_with_alpha(u.theme.panel_border, 110)
+  gi: I32 = 0
+  while gi <= 8
+    gx = px + (pw * gi) / 8
+    cv.canvas_fill_rect(c, cv.Rect.new(gx, py, 1, ph), grid_col)
+    gi += 1
+  end
+  gyi: I32 = 0
+  while gyi <= 4
+    gy = py + (ph * gyi) / 4
+    cv.canvas_fill_rect(c, cv.Rect.new(px, gy, pw, 1), grid_col)
+    gyi += 1
+  end
+
+  # 3. Collect visible series
+  vis = Array[sig.SignalSeries].new()
+  si: Usize = 0
+  while si < app.series.len
+    if app.series[si].visible
+      vis.push(app.series[si])
+    end
+    si += 1
+  end
+
+  # 4. Event markers (EV) with staggered vertical labels to avoid collisions
+  mdf_opt = app.mdf_file
+  if app.show_events and mdf_opt != nil
+    ei: Usize = 0
+    last_ex: I32 = -1000
+    row_flip = false
+    while ei < mdf_opt.events.len
+      ev = mdf_opt.events[ei]
+      ex = time_to_x(ev.time_s(), app.view_t_min, app.view_t_max, px, pw)
+      if ex >= px and ex <= px + pw
+        draw_dashed_vline(c, ex, py, py + ph, col.rgba(251, 191, 36, 120), 4, 4)
+        ly = py - 14
+        if ex - last_ex < 115 and !row_flip
+          ly = py - 26
+          row_flip = true
+        else
+          row_flip = false
+        end
+        cv.canvas_draw_text_px(c, ex + 3, ly, ev.name, 10, false, u.theme.warning)
+        last_ex = ex
+      end
+      ei += 1
+    end
+  end
+
+  # 5. Plot visible channels using min-max bucket decimation
+  if vis.len == 0
+    cv.canvas_draw_text_px(c, px + pw / 2 - 90, py + ph / 2 - 6, "Select signals in the left rail", 13, false, u.theme.text_muted)
+  else
+    n_vis = vis.len.to_i32
+    bucket_cnt = pw.to_usize
+    if bucket_cnt > 1400
+      bucket_cnt = 1400
+    end
+    vi: Usize = 0
+    while vi < vis.len
+      s = vis[vi]
+      s.ensure_bounds()
+      v_min = s.min_cached
+      v_max = s.max_cached
+      if v_max <= v_min
+        v_min = v_min - 1.0
+        v_max = v_max + 1.0
+      else
+        pad_v = (v_max - v_min) * 0.08
+        v_min = v_min - pad_v
+        v_max = v_max + pad_v
+      end
+      lane_y = py
+      lane_h = ph
+      if app.stacked_mode
+        lane_h = ph / n_vis
+        lane_y = py + vi.to_i32 * lane_h
+        if vi > 0
+          cv.canvas_fill_rect(c, cv.Rect.new(px, lane_y, pw, 1), u.theme.panel_border)
+        end
+      end
+      tc = th.trace_color(s.color_idx)
+      buckets = dec.decimate_minmax(s.times_s.as_slice, s.values.as_slice, app.view_t_min, app.view_t_max, bucket_cnt)
+      prev_valid = false
+      prev_x: I32 = 0
+      prev_y: I32 = 0
+      bi: Usize = 0
+      while bi < buckets.len
+        bk = buckets[bi]
+        if bk.has_data
+          bx_px = px + ((bi.to_f64 / buckets.len.to_f64) * pw.to_f64).to_i32
+          y_lo = val_to_y(bk.min_v, v_min, v_max, lane_y + 2, lane_h - 4)
+          y_hi = val_to_y(bk.max_v, v_min, v_max, lane_y + 2, lane_h - 4)
+          y_last = val_to_y(bk.last_v, v_min, v_max, lane_y + 2, lane_h - 4)
+          top_y = y_hi
+          bot_y = y_lo
+          if bot_y < top_y
+            tmp = top_y
+            top_y = bot_y
+            bot_y = tmp
+          end
+          if bot_y > top_y
+            cv.canvas_fill_rect(c, cv.Rect.new(bx_px, top_y, 2, bot_y - top_y + 1), tc)
+          end
+          if prev_valid
+            cv.canvas_draw_line_aa(c, prev_x, prev_y, bx_px, val_to_y(bk.first_v, v_min, v_max, lane_y + 2, lane_h - 4), 1.6.to_f32, tc)
+          end
+          prev_x = bx_px
+          prev_y = y_last
+          prev_valid = true
+        else
+          prev_valid = false
+        end
+        bi += 1
+      end
+      vi += 1
+    end
+  end
+
+  # 6. Draggable Cursor A & Cursor B
+  ax = time_to_x(app.cursor_a_s, app.view_t_min, app.view_t_max, px, pw)
+  bx = time_to_x(app.cursor_b_s, app.view_t_min, app.view_t_max, px, pw)
+  if ax >= px and ax <= px + pw
+    cv.canvas_fill_rect(c, cv.Rect.new(ax, py, 2, ph), col.rgb(56, 189, 248))
+    cv.canvas_fill_rounded_rect(c, cv.Rect.new(ax - 9, py - 16, 18, 15), 4, col.rgb(56, 189, 248), 0, col.rgb(56, 189, 248))
+    cv.canvas_draw_text_px(c, ax - 3, py - 14, "A", 10, true, col.rgb(10, 14, 20))
+  end
+  if bx >= px and bx <= px + pw
+    cv.canvas_fill_rect(c, cv.Rect.new(bx, py, 2, ph), col.rgb(251, 146, 60))
+    cv.canvas_fill_rounded_rect(c, cv.Rect.new(bx - 9, py - 16, 18, 15), 4, col.rgb(251, 146, 60), 0, col.rgb(251, 146, 60))
+    cv.canvas_draw_text_px(c, bx - 3, py - 14, "B", 10, true, col.rgb(10, 14, 20))
+  end
+
+  # 7. Hover crosshair
+  if in_plot
+    draw_dashed_vline(c, inp.mouse_x, py, py + ph, col.rgba(226, 232, 240, 90), 3, 3)
+  end
+  cv.canvas_pop_clip(c)
+
+  # 8. Axis labels outside clip rect
+  ti: I32 = 0
+  while ti <= 4
+    tx = px + (pw * ti) / 4
+    tv = app.view_t_min + ((app.view_t_max - app.view_t_min) * ti.to_f64) / 4.0
+    cv.canvas_draw_text_px(c, tx - 14, py + ph + 6, "#{th.fmt_f64(tv, 1)}s", 11, false, u.theme.text_muted)
+    ti += 1
+  end
+  if vis.len > 0
+    s0 = vis[0]
+    s0.ensure_bounds()
+    cv.canvas_draw_text_px(c, vp.x + 6, py, "#{th.fmt_f64(s0.max_cached, 1)}", 10, false, th.trace_color(s0.color_idx))
+    cv.canvas_draw_text_px(c, vp.x + 6, py + ph / 2 - 5, "#{th.fmt_f64(0.5 * (s0.max_cached + s0.min_cached), 1)}", 10, false, th.trace_color(s0.color_idx))
+    cv.canvas_draw_text_px(c, vp.x + 6, py + ph - 10, "#{th.fmt_f64(s0.min_cached, 1)}", 10, false, th.trace_color(s0.color_idx))
+  end
+
+  # 9. Cursor A/B Measurement Readout Table (4 visible rows fit cleanly inside 144px)
+  cols = Array[ui.TableColumn].new()
+  cols.push(ui.TableColumn.new("Signal", 136, false))
+  cols.push(ui.TableColumn.new("A (#{th.fmt_f64(app.cursor_a_s, 1)}s)", 98, false))
+  cols.push(ui.TableColumn.new("B (#{th.fmt_f64(app.cursor_b_s, 1)}s)", 98, false))
+  cols.push(ui.TableColumn.new("Delta", 85, false))
+  cols.push(ui.TableColumn.new("Win Min", 82, false))
+  cols.push(ui.TableColumn.new("Win Max", 82, false))
+  cols.push(ui.TableColumn.new("Mean / RMS", 0, false))
+  rows = Array[Array[String]].new()
+  ri: Usize = 0
+  while ri < vis.len and ri < 4
+    s = vis[ri]
+    ya = s.value_at(app.cursor_a_s)
+    yb = s.value_at(app.cursor_b_s)
+    wst = s.compute_window_stats(app.cursor_a_s, app.cursor_b_s, true)
+    r = Array[String].new()
+    r.push("#{s.name} [#{s.unit}]")
+    r.push(th.fmt_f64(ya, 2))
+    r.push(th.fmt_f64(yb, 2))
+    r.push(th.fmt_f64(yb - ya, 2))
+    r.push(th.fmt_f64(wst.min_v, 2))
+    r.push(th.fmt_f64(wst.max_v, 2))
+    r.push("#{th.fmt_f64(wst.mean_v, 2)} / #{th.fmt_f64(wst.rms_v, 2)}")
+    rows.push(r)
+    ri += 1
+  end
+  _ = u.table("cursor_readout", cols, rows, -1, 144)
+end

@@ -1,0 +1,682 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Vector .dbc parser supporting VERSION, BU_, BO_, SG_ (standard & extended mux),
+# CM_, VAL_, SIG_VALTYPE_, SG_MUL_VAL_, and BA_ attributes with line:col errors.
+
+import "std/result"
+import "std/fs" as fs
+import "std/math" as math
+import "dbc/ast" as ast
+
+class DbcParser
+  src: String
+  pos: Usize
+  line: U32
+  col: U32
+
+  def initialize(src: String)
+    @src = src
+    @pos = 0
+    @line = 1
+    @col = 1
+  end
+
+  def err_at(msg: String) -> String
+    "DBC parse error at #{@line}:#{@col}: #{msg}"
+  end
+
+  def eof() -> Bool
+    @pos >= @src.len
+  end
+
+  def peek() -> U8
+    if @pos < @src.len
+      return @src[@pos]
+    end
+    0
+  end
+
+  def advance() -> U8
+    if @pos >= @src.len
+      return 0
+    end
+    c = @src[@pos]
+    @pos += 1
+    if c == 10
+      @line += 1
+      @col = 1
+    else
+      @col += 1
+    end
+    c
+  end
+
+  def skip_ws_inline() -> Void
+    while !self.eof()
+      c = self.peek()
+      if c == 32 or c == 9 or c == 13
+        _ = self.advance()
+      else
+        break
+      end
+    end
+  end
+
+  def skip_ws_all() -> Void
+    while !self.eof()
+      c = self.peek()
+      if c == 32 or c == 9 or c == 13 or c == 10
+        _ = self.advance()
+      else
+        break
+      end
+    end
+  end
+
+  def skip_to_eol() -> Void
+    while !self.eof() and self.peek() != 10
+      _ = self.advance()
+    end
+    if !self.eof()
+      _ = self.advance()
+    end
+  end
+
+  def skip_to_semicolon() -> Void
+    in_str = false
+    while !self.eof()
+      c = self.advance()
+      if c == 34
+        in_str = !in_str
+      elsif c == 92 and in_str and !self.eof()
+        _ = self.advance()
+      elsif c == 59 and !in_str
+        break
+      end
+    end
+  end
+
+  def read_ident() -> String
+    self.skip_ws_inline()
+    start = @pos
+    while !self.eof()
+      c = self.peek()
+      is_ok = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95 or c == 45
+      if is_ok
+        _ = self.advance()
+      else
+        break
+      end
+    end
+    @src.slice(start, @pos).to_string
+  end
+
+  def read_quoted() -> Result[String, String]
+    self.skip_ws_inline()
+    if self.peek() != 34
+      return Result[String, String].err(self.err_at("expected '\"'"))
+    end
+    _ = self.advance()
+    out = Array[U8].new()
+    while !self.eof()
+      c = self.advance()
+      if c == 34
+        return Result[String, String].ok(out.as_slice.to_string)
+      elsif c == 92 and !self.eof()
+        nc = self.advance()
+        if nc == 110
+          out.push(10)
+        elsif nc == 116
+          out.push(9)
+        else
+          out.push(nc)
+        end
+      else
+        out.push(c)
+      end
+    end
+    Result[String, String].err(self.err_at("unterminated string literal"))
+  end
+
+  def read_u64() -> Result[U64, String]
+    self.skip_ws_inline()
+    val: U64 = 0
+    seen = false
+    while !self.eof()
+      c = self.peek()
+      if c >= 48 and c <= 57
+        val = val * 10 + (c - 48).to_u64
+        _ = self.advance()
+        seen = true
+      else
+        break
+      end
+    end
+    if !seen
+      return Result[U64, String].err(self.err_at("expected unsigned integer"))
+    end
+    Result[U64, String].ok(val)
+  end
+
+  def read_i64() -> Result[I64, String]
+    self.skip_ws_inline()
+    neg = false
+    if self.peek() == 45
+      neg = true
+      _ = self.advance()
+    elsif self.peek() == 43
+      _ = self.advance()
+    end
+    ures = self.read_u64()
+    match ures
+    when .err(e)
+      return Result[I64, String].err(e)
+    when .ok(u)
+      if neg
+        return Result[I64, String].ok(0 - u.to_i64)
+      end
+      return Result[I64, String].ok(u.to_i64)
+    end
+  end
+
+  def read_f64() -> Result[F64, String]
+    self.skip_ws_inline()
+    neg = false
+    if self.peek() == 45
+      neg = true
+      _ = self.advance()
+    elsif self.peek() == 43
+      _ = self.advance()
+    end
+    val: F64 = 0.0
+    seen = false
+    while !self.eof() and self.peek() >= 48 and self.peek() <= 57
+      val = val * 10.0 + (self.advance() - 48).to_f64
+      seen = true
+    end
+    if !self.eof() and self.peek() == 46
+      _ = self.advance()
+      place: F64 = 0.1
+      while !self.eof() and self.peek() >= 48 and self.peek() <= 57
+        val = val + (self.advance() - 48).to_f64 * place
+        place = place * 0.1
+        seen = true
+      end
+    end
+    if !self.eof() and (self.peek() == 101 or self.peek() == 69)
+      _ = self.advance()
+      eneg = false
+      if !self.eof() and (self.peek() == 45 or self.peek() == 43)
+        eneg = self.advance() == 45
+      end
+      ei: I64 = 0
+      while !self.eof() and self.peek() >= 48 and self.peek() <= 57
+        ei = ei * 10 + (self.advance() - 48).to_i64
+      end
+      if eneg
+        ei = 0 - ei
+      end
+      val = val * math.pow_f64(10.0, ei.to_f64)
+    end
+    if !seen
+      return Result[F64, String].err(self.err_at("expected number"))
+    end
+    if neg
+      val = 0.0 - val
+    end
+    Result[F64, String].ok(val)
+  end
+
+  def expect_char(ch: U8) -> Result[Bool, String]
+    self.skip_ws_inline()
+    if self.peek() != ch
+      return Result[Bool, String].err(self.err_at("expected character '#{ch}'"))
+    end
+    _ = self.advance()
+    Result[Bool, String].ok(true)
+  end
+
+  def parse_signal(msg: ast.DbcMessage) -> Result[Bool, String]
+    sig_name = self.read_ident()
+    if sig_name.len == 0
+      return Result[Bool, String].err(self.err_at("expected signal name"))
+    end
+    sg = ast.DbcSignal.new(sig_name)
+
+    # Optional multiplex indicator: "M" or "m<uint>" or "m<uint>M"
+    self.skip_ws_inline()
+    if self.peek() != 58
+      tok = self.read_ident()
+      if tok == "M"
+        sg.is_mux_switch = true
+      elsif tok.len >= 2 and tok[0] == 109
+        sg.is_multiplexed = true
+        mv: U64 = 0
+        idx: Usize = 1
+        while idx < tok.len
+          c = tok[idx]
+          if c >= 48 and c <= 57
+            mv = mv * 10 + (c - 48).to_u64
+          elsif c == 77
+            sg.is_mux_switch = true
+          end
+          idx += 1
+        end
+        sg.mux_value = mv
+      end
+    end
+
+    c1 = self.expect_char(58)
+    match c1
+    when .err(e)
+      return Result[Bool, String].err(e)
+    when .ok(_)
+    end
+    sb_res = self.read_u64()
+    match sb_res
+    when .err(e)
+      return Result[Bool, String].err(e)
+    when .ok(v)
+      sg.start_bit = v.to_u32
+    end
+    c2 = self.expect_char(124)
+    match c2
+    when .err(e)
+      return Result[Bool, String].err(e)
+    when .ok(_)
+    end
+    bl_res = self.read_u64()
+    match bl_res
+    when .err(e)
+      return Result[Bool, String].err(e)
+    when .ok(v)
+      sg.bit_len = v.to_u32
+    end
+    c3 = self.expect_char(64)
+    match c3
+    when .err(e)
+      return Result[Bool, String].err(e)
+    when .ok(_)
+    end
+    bo_ch = self.advance()
+    if bo_ch == 49
+      sg.is_intel = true
+    elsif bo_ch == 48
+      sg.is_intel = false
+    else
+      return Result[Bool, String].err(self.err_at("expected byte order '0' or '1'"))
+    end
+    sgn_ch = self.advance()
+    if sgn_ch == 45
+      sg.is_signed = true
+    elsif sgn_ch == 43
+      sg.is_signed = false
+    else
+      return Result[Bool, String].err(self.err_at("expected sign '+' or '-'"))
+    end
+
+    # (factor,offset)
+    _ = self.expect_char(40)
+    fres = self.read_f64()
+    match fres
+    when .err(e)
+      return Result[Bool, String].err(e)
+    when .ok(v)
+      sg.factor = v
+    end
+    _ = self.expect_char(44)
+    ores = self.read_f64()
+    match ores
+    when .err(e)
+      return Result[Bool, String].err(e)
+    when .ok(v)
+      sg.offset = v
+    end
+    _ = self.expect_char(41)
+
+    # [min|max]
+    _ = self.expect_char(91)
+    mnr = self.read_f64()
+    match mnr
+    when .ok(v)
+      sg.min_v = v
+    when .err(_)
+    end
+    _ = self.expect_char(124)
+    mxr = self.read_f64()
+    match mxr
+    when .ok(v)
+      sg.max_v = v
+    when .err(_)
+    end
+    _ = self.expect_char(93)
+
+    # "unit"
+    ures = self.read_quoted()
+    match ures
+    when .ok(u)
+      sg.unit = u
+    when .err(e)
+      return Result[Bool, String].err(e)
+    end
+
+    # receivers (comma-separated)
+    self.skip_ws_inline()
+    while !self.eof() and self.peek() != 10
+      r = self.read_ident()
+      if r.len > 0
+        sg.receivers.push(r)
+      end
+      self.skip_ws_inline()
+      if self.peek() == 44
+        _ = self.advance()
+      else
+        break
+      end
+    end
+    self.skip_to_eol()
+    msg.signals.push(sg)
+    Result[Bool, String].ok(true)
+  end
+
+  def parse(db: ast.DbcDatabase) -> Result[ast.DbcDatabase, String]
+    cur_msg: ast.DbcMessage? = nil
+    while !self.eof()
+      self.skip_ws_all()
+      if self.eof()
+        break
+      end
+      kw = self.read_ident()
+      if kw == "VERSION"
+        qr = self.read_quoted()
+        match qr
+        when .ok(v)
+          db.version = v
+        when .err(_)
+        end
+        self.skip_to_eol()
+      elsif kw == "NS_"
+        # Skip new-symbols block until a blank line or non-indented keyword
+        self.skip_to_eol()
+        while !self.eof()
+          c = self.peek()
+          if c == 9 or c == 32
+            self.skip_to_eol()
+          elsif c == 10 or c == 13
+            _ = self.advance()
+            break
+          else
+            break
+          end
+        end
+      elsif kw == "BS_"
+        self.skip_to_eol()
+      elsif kw == "BU_"
+        _ = self.expect_char(58)
+        self.skip_ws_inline()
+        while !self.eof() and self.peek() != 10
+          nd = self.read_ident()
+          if nd.len == 0
+            break
+          end
+          db.nodes.push(nd)
+          self.skip_ws_inline()
+        end
+        self.skip_to_eol()
+      elsif kw == "BO_"
+        id_res = self.read_u64()
+        raw_id: U32 = 0
+        match id_res
+        when .err(e)
+          return Result[ast.DbcDatabase, String].err(e)
+        when .ok(v)
+          raw_id = v.to_u32
+        end
+        mname = self.read_ident()
+        _ = self.expect_char(58)
+        dlc_res = self.read_u64()
+        dlc: U8 = 8
+        match dlc_res
+        when .err(e)
+          return Result[ast.DbcDatabase, String].err(e)
+        when .ok(v)
+          dlc = v.to_u8
+        end
+        sender = self.read_ident()
+        self.skip_to_eol()
+        m = ast.DbcMessage.new(raw_id, mname, dlc, sender)
+        db.messages.push(m)
+        cur_msg = m
+      elsif kw == "SG_"
+        if cur_msg == nil
+          return Result[ast.DbcDatabase, String].err(self.err_at("SG_ outside of BO_ message"))
+        end
+        sr = self.parse_signal(cur_msg)
+        match sr
+        when .err(e)
+          return Result[ast.DbcDatabase, String].err(e)
+        when .ok(_)
+        end
+      elsif kw == "CM_"
+        self.skip_ws_inline()
+        if self.peek() == 34
+          qr = self.read_quoted()
+          match qr
+          when .ok(s)
+            db.comment = s
+          when .err(_)
+          end
+        else
+          kind = self.read_ident()
+          if kind == "BO_"
+            id_r = self.read_u64()
+            qr = self.read_quoted()
+            match id_r
+            when .ok(rid)
+              match qr
+              when .ok(txt)
+                mopt = db.find_message_by_raw_id(rid.to_u32)
+                if mopt != nil
+                  mopt.comment = txt
+                end
+              when .err(_)
+              end
+            when .err(_)
+            end
+          elsif kind == "SG_"
+            id_r = self.read_u64()
+            sname = self.read_ident()
+            qr = self.read_quoted()
+            match id_r
+            when .ok(rid)
+              match qr
+              when .ok(txt)
+                mopt = db.find_message_by_raw_id(rid.to_u32)
+                if mopt != nil
+                  sopt = mopt.find_signal(sname)
+                  if sopt != nil
+                    sopt.comment = txt
+                  end
+                end
+              when .err(_)
+              end
+            when .err(_)
+            end
+          end
+        end
+        self.skip_to_semicolon()
+      elsif kw == "VAL_"
+        id_r = self.read_u64()
+        sname = self.read_ident()
+        match id_r
+        when .ok(rid)
+          mopt = db.find_message_by_raw_id(rid.to_u32)
+          sopt: ast.DbcSignal? = nil
+          if mopt != nil
+            sopt = mopt.find_signal(sname)
+          end
+          while !self.eof()
+            self.skip_ws_all()
+            if self.peek() == 59
+              _ = self.advance()
+              break
+            end
+            vr = self.read_i64()
+            match vr
+            when .err(_)
+              self.skip_to_semicolon()
+              break
+            when .ok(rv)
+              lr = self.read_quoted()
+              match lr
+              when .err(_)
+                self.skip_to_semicolon()
+                break
+              when .ok(lbl)
+                if sopt != nil
+                  sopt.val_table.push(ast.DbcValEntry.new(rv, lbl))
+                end
+              end
+            end
+          end
+        when .err(_)
+          self.skip_to_semicolon()
+        end
+      elsif kw == "SIG_VALTYPE_"
+        id_r = self.read_u64()
+        sname = self.read_ident()
+        _ = self.expect_char(58)
+        vt_r = self.read_u64()
+        match id_r
+        when .ok(rid)
+          match vt_r
+          when .ok(vt)
+            mopt = db.find_message_by_raw_id(rid.to_u32)
+            if mopt != nil
+              sopt = mopt.find_signal(sname)
+              if sopt != nil
+                sopt.val_type = vt.to_u8
+              end
+            end
+          when .err(_)
+          end
+        when .err(_)
+        end
+        self.skip_to_semicolon()
+      elsif kw == "SG_MUL_VAL_"
+        id_r = self.read_u64()
+        sname = self.read_ident()
+        sw_name = self.read_ident()
+        em = ast.DbcExtMux.new(sw_name)
+        while !self.eof()
+          self.skip_ws_inline()
+          if self.peek() == 59
+            _ = self.advance()
+            break
+          end
+          lor = self.read_u64()
+          match lor
+          when .err(_)
+            self.skip_to_semicolon()
+            break
+          when .ok(lo)
+            _ = self.expect_char(45)
+            hir = self.read_u64()
+            match hir
+            when .ok(hi)
+              em.ranges.push(ast.DbcMuxRange.new(lo, hi))
+            when .err(_)
+              self.skip_to_semicolon()
+              break
+            end
+          end
+          self.skip_ws_inline()
+          if self.peek() == 44
+            _ = self.advance()
+          end
+        end
+        match id_r
+        when .ok(rid)
+          mopt = db.find_message_by_raw_id(rid.to_u32)
+          if mopt != nil
+            sopt = mopt.find_signal(sname)
+            if sopt != nil
+              sopt.ext_mux.push(em)
+            end
+          end
+        when .err(_)
+        end
+      elsif kw == "BA_"
+        aname_r = self.read_quoted()
+        aname = ""
+        has_aname = false
+        match aname_r
+        when .ok(an)
+          aname = an
+          has_aname = true
+        when .err(_)
+          self.skip_to_semicolon()
+        end
+        if has_aname
+          self.skip_ws_inline()
+          tk = self.read_ident()
+          if tk == "BO_"
+            rid_r = self.read_u64()
+            self.skip_ws_inline()
+            vtxt = ""
+            if self.peek() == 34
+              qr = self.read_quoted()
+              match qr
+              when .ok(s)
+                vtxt = s
+              when .err(_)
+              end
+            else
+              vi = self.read_i64()
+              match vi
+              when .ok(iv)
+                vtxt = "#{iv}"
+                if aname == "VFrameFormat" and (iv == 14 or iv == 15)
+                  match rid_r
+                  when .ok(rid)
+                    mopt = db.find_message_by_raw_id(rid.to_u32)
+                    if mopt != nil
+                      mopt.is_fd = true
+                    end
+                  when .err(_)
+                  end
+                end
+              when .err(_)
+              end
+            end
+            match rid_r
+            when .ok(rid)
+              db.attributes.push(ast.DbcAttribute.new("BO_", aname, rid.to_u32, "", vtxt))
+            when .err(_)
+            end
+          end
+          self.skip_to_semicolon()
+        end
+      else
+        self.skip_to_eol()
+      end
+    end
+    Result[ast.DbcDatabase, String].ok(db)
+  end
+end
+
+def parse_dbc_string(src: String, source_path: String = "", bus_channel: U16 = 0) -> Result[ast.DbcDatabase, String]
+  db = ast.DbcDatabase.new(source_path)
+  db.bus_channel = bus_channel
+  p = DbcParser.new(src)
+  p.parse(db)
+end
+
+def load_dbc_file(path: String, bus_channel: U16 = 0) -> Result[ast.DbcDatabase, String]
+  content = fs.read_file(path)
+  if content == nil
+    return Result[ast.DbcDatabase, String].err("failed to read DBC file: #{path}")
+  end
+  parse_dbc_string(content, path, bus_channel)
+end

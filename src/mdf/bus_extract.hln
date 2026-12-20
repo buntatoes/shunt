@@ -1,0 +1,205 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# ASAM MDF4 CAN / CAN-FD bus-logging extractor producing unified CanFrame streams.
+
+import "std/result"
+import "core/binary" as bin
+import "mdf/types" as mt
+import "mdf/reader" as mr
+import "mdf/conversion" as conv
+import "can/types" as cant
+
+def ends_with_ci(name: String, suffix: String) -> Bool
+  if name.len < suffix.len
+    return false
+  end
+  off = name.len - suffix.len
+  i: Usize = 0
+  while i < suffix.len
+    a = name[off + i]
+    b = suffix[i]
+    if a >= 65 and a <= 90
+      a = a + 32
+    end
+    if b >= 65 and b <= 90
+      b = b + 32
+    end
+    if a != b
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def is_can_bus_group(cg: mt.MdfChannelGroup) -> Bool
+  src = cg.source
+  if src != nil and src.bus_type == mt.mdf_bus_can
+    return true
+  end
+  if cg.is_bus_event()
+    ci: Usize = 0
+    while ci < cg.channels.len
+      if ends_with_ci(cg.channels[ci].name, "ID") or ends_with_ci(cg.channels[ci].name, "CAN_DataFrame")
+        return true
+      end
+      ci += 1
+    end
+  end
+  false
+end
+
+def find_member(cg: mt.MdfChannelGroup, suffix: String) -> mt.MdfChannel?
+  ci: Usize = 0
+  while ci < cg.channels.len
+    if cg.channels[ci].name == suffix or ends_with_ci(cg.channels[ci].name, suffix)
+      return cg.channels[ci]
+    end
+    ci += 1
+  end
+  nil
+end
+
+def extract_all_can_frames(mdf: mr.MdfFile) -> Result[Array[cant.CanFrame], String]
+  out = Array[cant.CanFrame].new()
+  di: Usize = 0
+  while di < mdf.data_groups.len
+    dg = mdf.data_groups[di]
+    gi: Usize = 0
+    while gi < dg.groups.len
+      cg = dg.groups[gi]
+      if is_can_bus_group(cg)
+        id_ch = find_member(cg, "ID")
+        data_ch = find_member(cg, "DataBytes")
+        if id_ch != nil and data_ch != nil
+          rres = mdf.read_group_records(dg, cg)
+          raw = Array[U8].new()
+          match rres
+          when .err(e)
+            return Result[Array[cant.CanFrame], String].err(e)
+          when .ok(arr)
+            raw = arr
+          end
+          rsz = cg.record_size()
+          if rsz > 0
+            bus_ch = find_member(cg, "BusChannel")
+            dlc_ch = find_member(cg, "DLC")
+            len_ch = find_member(cg, "DataLength")
+            flg_ch = find_member(cg, "Flags")
+            brs_ch = find_member(cg, "BRS")
+            edl_ch = find_member(cg, "EDL")
+            ide_ch = find_member(cg, "IDE")
+            dir_ch = find_member(cg, "Dir")
+            master_ch: mt.MdfChannel? = nil
+            if cg.master_idx >= 0 and cg.master_idx.to_usize < cg.channels.len
+              master_ch = cg.channels[cg.master_idx.to_usize]
+            end
+
+            sl = raw.as_slice
+            n_recs = sl.len / rsz
+            if cg.cycle_count > 0 and cg.cycle_count.to_usize < n_recs
+              n_recs = cg.cycle_count.to_usize
+            end
+            ri: Usize = 0
+            while ri < n_recs
+              rec_sl = sl.slice(ri * rsz, (ri + 1) * rsz)
+              fr = cant.can_frame_empty()
+              t_s = ri.to_f64 * 0.001
+              if master_ch != nil
+                mch = master_ch
+                if mch.cn_type == mt.mdf_cn_virtual_master
+                  t_s = conv.apply_cc_numeric(mch.conversion, ri.to_f64)
+                else
+                  t_s = conv.apply_cc_numeric(mch.conversion, mdf.extract_channel_raw_value(rec_sl, mch))
+                end
+              end
+              fr.timestamp_ns = mdf.header.start_time_ns.to_i64 + (t_s * 1000000000.0).to_i64
+
+              raw_id = mdf.extract_channel_raw_value(rec_sl, id_ch).to_u64.to_u32
+              if (raw_id & 0x80000000) != 0
+                fr.flags = fr.flags | cant.can_flag_ext
+                fr.can_id = raw_id & 0x1FFFFFFF
+              else
+                fr.can_id = raw_id & 0x7FF
+              end
+              if bus_ch != nil
+                fr.bus = mdf.extract_channel_raw_value(rec_sl, bus_ch).to_u64.to_u16
+              end
+              if dlc_ch != nil
+                fr.dlc = mdf.extract_channel_raw_value(rec_sl, dlc_ch).to_u64.to_u8
+              end
+              if flg_ch != nil
+                fr.flags = fr.flags | mdf.extract_channel_raw_value(rec_sl, flg_ch).to_u64.to_u8
+              end
+              if ide_ch != nil and mdf.extract_channel_raw_value(rec_sl, ide_ch) > 0.5
+                fr.flags = fr.flags | cant.can_flag_ext
+              end
+              if edl_ch != nil and mdf.extract_channel_raw_value(rec_sl, edl_ch) > 0.5
+                fr.flags = fr.flags | cant.can_flag_fd
+              end
+              if brs_ch != nil and mdf.extract_channel_raw_value(rec_sl, brs_ch) > 0.5
+                fr.flags = fr.flags | cant.can_flag_brs
+              end
+              if dir_ch != nil and mdf.extract_channel_raw_value(rec_sl, dir_ch) > 0.5
+                fr.flags = fr.flags | cant.can_flag_tx
+              end
+
+              if len_ch != nil
+                fr.len = mdf.extract_channel_raw_value(rec_sl, len_ch).to_u64.to_u8
+              else
+                fr.len = cant.can_dlc_to_len(fr.dlc, cant.can_frame_is_fd(fr))
+              end
+              if fr.len > 64
+                fr.len = 64
+              end
+
+              # Copy fixed byte array or dereference VLSD/SD payload offset
+              dch = data_ch
+              if dch.cn_type == mt.mdf_cn_vlsd and dch.byte_offset.to_usize + 8 <= rec_sl.len
+                sd_off = bin.get_u64_le(rec_sl, dch.byte_offset.to_usize)
+                vres = mdf.read_vlsd_bytes(dch, sd_off)
+                match vres
+                when .ok(vb)
+                  vlen = vb.len
+                  if vlen > 64
+                    vlen = 64
+                  end
+                  fr.len = vlen.to_u8
+                  k: Usize = 0
+                  while k < vlen
+                    fr.data[k] = vb[k]
+                    k += 1
+                  end
+                when .err(_)
+                end
+              else
+                dbo = dch.byte_offset.to_usize
+                max_b = (dch.bit_count / 8).to_usize
+                if max_b == 0
+                  max_b = 8
+                end
+                if max_b > 64
+                  max_b = 64
+                end
+                if fr.len == 0 or fr.len.to_usize > max_b
+                  fr.len = max_b.to_u8
+                end
+                k: Usize = 0
+                while k < fr.len.to_usize and dbo + k < rec_sl.len
+                  fr.data[k] = rec_sl[dbo + k]
+                  k += 1
+                end
+              end
+              out.push(fr)
+              ri += 1
+            end
+          end
+        end
+      end
+      gi += 1
+    end
+    di += 1
+  end
+  Result[Array[cant.CanFrame], String].ok(out)
+end

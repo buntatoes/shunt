@@ -1,0 +1,282 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for MDF 4.10 / 4.30 reader, writer, DZ codecs, GD guards,
+# column-oriented CG, CC conversions (0..11), attachments, bus extraction, and unfinalized recovery.
+
+import "std/test" as t
+import "std/fs" as fs
+import "std/math" as math
+import "os/platform" as plat
+import "mdf/types" as mt
+import "mdf/reader" as mr
+import "mdf/writer" as mw
+import "mdf/conversion" as conv
+import "mdf/bus_extract" as bx
+import "fixtures/generator" as gen
+
+def test_cc_conversions_all_types() -> Void
+  # Linear: P1 + P2 * x
+  cc1 = mt.MdfConversion.new()
+  cc1.cc_type = mt.mdf_cc_linear
+  cc1.vals.push(2.0)
+  cc1.vals.push(0.5)
+  t.assert(math.abs_f64(conv.apply_cc_numeric(cc1, 10.0) - 7.0) < 0.000001, "cc linear")
+
+  # Rational: (2x^2 + 3x + 1) / (x + 1) at x = 2 -> (8+6+1)/3 = 5.0
+  cc2 = mt.MdfConversion.new()
+  cc2.cc_type = mt.mdf_cc_rational
+  cc2.vals.push(2.0)
+  cc2.vals.push(3.0)
+  cc2.vals.push(1.0)
+  cc2.vals.push(0.0)
+  cc2.vals.push(1.0)
+  cc2.vals.push(1.0)
+  t.assert(math.abs_f64(conv.apply_cc_numeric(cc2, 2.0) - 5.0) < 0.000001, "cc rational")
+
+  # Algebraic: sqrt(X * 4) + 2^3 at X = 9 -> 6 + 8 = 14
+  cc3 = mt.MdfConversion.new()
+  cc3.cc_type = mt.mdf_cc_algebraic
+  cc3.formula = "sqrt(X * 4) + 2^3"
+  t.assert(math.abs_f64(conv.apply_cc_numeric(cc3, 9.0) - 14.0) < 0.000001, "cc algebraic")
+
+  # Tabular with interpolation
+  cc4 = mt.MdfConversion.new()
+  cc4.cc_type = mt.mdf_cc_tab_interp
+  cc4.vals.push(0.0)
+  cc4.vals.push(0.0)
+  cc4.vals.push(10.0)
+  cc4.vals.push(100.0)
+  t.assert(math.abs_f64(conv.apply_cc_numeric(cc4, 2.5) - 25.0) < 0.000001, "cc tab interp")
+
+  # Tabular without interpolation
+  cc5 = mt.MdfConversion.new()
+  cc5.cc_type = mt.mdf_cc_tab_no_interp
+  cc5.vals.push(0.0)
+  cc5.vals.push(10.0)
+  cc5.vals.push(10.0)
+  cc5.vals.push(99.0)
+  t.assert(math.abs_f64(conv.apply_cc_numeric(cc5, 7.0) - 99.0) < 0.000001, "cc tab no interp")
+
+  # Range to value
+  cc6 = mt.MdfConversion.new()
+  cc6.cc_type = mt.mdf_cc_range_to_val
+  cc6.vals.push(0.0)
+  cc6.vals.push(5.0)
+  cc6.vals.push(1.0)
+  cc6.vals.push(5.0)
+  cc6.vals.push(10.0)
+  cc6.vals.push(2.0)
+  cc6.vals.push(99.0)
+  t.assert(math.abs_f64(conv.apply_cc_numeric(cc6, 6.0) - 2.0) < 0.000001, "cc range2val hit")
+  t.assert(math.abs_f64(conv.apply_cc_numeric(cc6, 20.0) - 99.0) < 0.000001, "cc range2val default")
+
+  # Value to text
+  cc7 = mt.MdfConversion.new()
+  cc7.cc_type = mt.mdf_cc_val_to_text
+  cc7.vals.push(0.0)
+  cc7.vals.push(1.0)
+  cc7.ref_texts.push("OFF")
+  cc7.ref_texts.push("ON")
+  cc7.ref_texts.push("UNK")
+  cc7.ref_convs.push(nil)
+  cc7.ref_convs.push(nil)
+  t.assert_eq_str(conv.apply_cc_text(cc7, 1.0), "ON", "cc val2text")
+  t.assert_eq_str(conv.apply_cc_text(cc7, 7.0), "UNK", "cc val2text default")
+
+  # Range to text
+  cc8 = mt.MdfConversion.new()
+  cc8.cc_type = mt.mdf_cc_range_to_text
+  cc8.vals.push(0.0)
+  cc8.vals.push(20.0)
+  cc8.ref_texts.push("LOW")
+  cc8.ref_texts.push("HIGH")
+  cc8.ref_convs.push(nil)
+  t.assert_eq_str(conv.apply_cc_text(cc8, 12.0), "LOW", "cc range2text")
+
+  # Text to value
+  cc9 = mt.MdfConversion.new()
+  cc9.cc_type = mt.mdf_cc_text_to_val
+  cc9.ref_texts.push("CHARGE")
+  cc9.vals.push(2.0)
+  cc9.vals.push(-1.0)
+  t.assert(math.abs_f64(conv.apply_cc_text_to_val(cc9, "CHARGE") - 2.0) < 0.000001, "cc text2val")
+
+  # Text to text
+  cc10 = mt.MdfConversion.new()
+  cc10.cc_type = mt.mdf_cc_text_to_text
+  cc10.ref_texts.push("OK")
+  cc10.ref_texts.push("NOMINAL")
+  t.assert_eq_str(conv.apply_cc_text_to_text(cc10, "OK"), "NOMINAL", "cc text2text")
+
+  # Bitfield text
+  cc11 = mt.MdfConversion.new()
+  cc11.cc_type = mt.mdf_cc_bitfield_text
+  cc11.vals.push(1.0)
+  cc11.vals.push(4.0)
+  cc11.ref_texts.push("OVP")
+  cc11.ref_texts.push("OTP")
+  t.assert_eq_str(conv.apply_cc_text(cc11, 5.0), "OVP|OTP", "cc bitfield")
+end
+
+def test_mdf41_bms_pack_fixture() -> Void
+  dir = plat.join_path(fs.temp_dir(), "shunt_mdf_t1")
+  gres = gen.generate_all_fixtures(dir)
+  match gres
+  when .err(e)
+    t.fail("fixture gen failed: #{e}")
+    return
+  when .ok(_)
+  end
+  defer fs.remove_all(dir)
+
+  p41 = plat.join_path(dir, "bms_pack_v41.mf4")
+  ores = mr.open_mdf(p41)
+  match ores
+  when .err(e)
+    t.fail("open bms_pack_v41 failed: #{e}")
+    return
+  when .ok(mdf)
+    defer mdf.close()
+    t.assert_eq_u64(mdf.id_blk.version.to_u64, 410, "v41 version")
+    t.assert_eq_u64(mdf.channel_count().to_u64, 116, "116 channels (t + 96V + 16T + 3 pack)")
+    t.assert_eq_u64(mdf.events.len.to_u64, 4, "4 events")
+    t.assert_eq_u64(mdf.file_history.len.to_u64, 1, "1 fh entry")
+    t.assert_eq_u64(mdf.attachments.len.to_u64, 1, "1 attachment")
+    t.assert(mdf.comp_stats.dz_transpose_deflate >= 1, "transpose+deflate DZ counted")
+
+    # Verify attachment text
+    ares = mdf.extract_attachment(mdf.attachments[0])
+    match ares
+    when .ok(ab)
+      t.assert(ab.as_slice.to_string.len > 10, "attachment extracted")
+    when .err(e)
+      t.fail("attachment extract failed: #{e}")
+    end
+
+    # Verify Pack_I invalidation at index 150
+    ich = mdf.find_channel_by_name("Pack_I")
+    t.assert(ich != nil, "Pack_I found")
+    if ich != nil
+      sres = mdf.read_channel_series(ich)
+      match sres
+      when .ok(ser)
+        t.assert_eq_u64(ser.len().to_u64, 600, "Pack_I 600 samples")
+        t.assert(ser.invalid[150], "Pack_I sample 150 invalid")
+        t.assert(!ser.invalid[10], "Pack_I sample 10 valid")
+        t.assert(math.abs_f64(ser.values[10] - 45.0) < 0.001, "Pack_I CC charge 45A")
+      when .err(e)
+        t.fail("read Pack_I failed: #{e}")
+      end
+    end
+  end
+end
+
+def test_mdf43_zstd_lz4_gd_column_and_unfin() -> Void
+  dir = plat.join_path(fs.temp_dir(), "shunt_mdf_t2")
+  gres = gen.generate_all_fixtures(dir)
+  match gres
+  when .err(e)
+    t.fail("fixture gen failed: #{e}")
+    return
+  when .ok(_)
+  end
+  defer fs.remove_all(dir)
+
+  p43 = plat.join_path(dir, "bms_adas_v43.mf4")
+  ores = mr.open_mdf(p43)
+  match ores
+  when .err(e)
+    t.fail("open bms_adas_v43 failed: #{e}")
+    return
+  when .ok(mdf)
+    defer mdf.close()
+    t.assert_eq_u64(mdf.id_blk.version.to_u64, 430, "v43 version")
+    t.assert(mdf.comp_stats.dz_transpose_zstd >= 1, "zstd transpose DZ present")
+    t.assert(mdf.comp_stats.dz_lz4 >= 1, "lz4 DZ present")
+    t.assert(mdf.comp_stats.dz_transpose_lz4 >= 1, "lz4 transpose DZ present")
+    t.assert(mdf.comp_stats.col_oriented_groups == 1, "column-oriented CG detected")
+    t.assert(mdf.comp_stats.gd_skipped >= 1, "future GD 499 skipped")
+
+    # Read Zstd+Transpose channel
+    hv_ch = mdf.find_channel_by_name("HV_Bus_V")
+    t.assert(hv_ch != nil, "HV_Bus_V found")
+    if hv_ch != nil
+      sr = mdf.read_channel_series(hv_ch)
+      match sr
+      when .ok(ser)
+        t.assert_eq_u64(ser.len().to_u64, 200, "HV_Bus_V len 200")
+        t.assert(math.abs_f64(ser.values[0] - 360.0) < 0.001, "HV_Bus_V[0]=360")
+      when .err(e)
+        t.fail("read HV_Bus_V failed: #{e}")
+      end
+    end
+
+    # Read Column-oriented LZ4+Transpose channel
+    col_ch = mdf.find_channel_by_name("Col_Cell_V")
+    t.assert(col_ch != nil, "Col_Cell_V found")
+    if col_ch != nil
+      sr2 = mdf.read_channel_series(col_ch)
+      match sr2
+      when .ok(ser2)
+        t.assert_eq_u64(ser2.len().to_u64, 200, "Col_Cell_V len 200")
+        t.assert(math.abs_f64(ser2.values[0] - 4.05) < 0.001, "Col_Cell_V[0]=4.05")
+        t.assert(math.abs_f64(ser2.values[100] - 3.95) < 0.001, "Col_Cell_V[100]=3.95")
+      when .err(e)
+        t.fail("read Col_Cell_V failed: #{e}")
+      end
+    end
+
+    # Compressed Zstd attachment extraction
+    t.assert_eq_u64(mdf.attachments.len.to_u64, 1, "v43 attachment")
+    ares = mdf.extract_attachment(mdf.attachments[0])
+    match ares
+    when .ok(bytes)
+      t.assert(bytes.as_slice.to_string == "MDF 4.30 Zstd compressed attachment payload repeated repeated repeated 1234567890", "zstd attachment match")
+    when .err(e)
+      t.fail("zstd attachment failed: #{e}")
+    end
+  end
+
+  # Verify unfinalized crash recovery reads complete records without crashing
+  pc = plat.join_path(dir, "unfinalized_crash.mf4")
+  cres = mr.open_mdf(pc)
+  match cres
+  when .err(e)
+    t.fail("unfinalized open failed: #{e}")
+  when .ok(cmdf)
+    defer cmdf.close()
+    t.assert(cmdf.id_blk.is_unfinalized(), "marked unfinalized")
+    cs = cmdf.find_channel_by_name("Crash_Sig")
+    t.assert(cs != nil, "Crash_Sig found")
+    if cs != nil
+      sr3 = cmdf.read_channel_series(cs)
+      match sr3
+      when .ok(ser3)
+        t.assert_eq_u64(ser3.len().to_u64, 9, "9 intact records recovered before truncated tail")
+        t.assert(math.abs_f64(ser3.values[0] - 42.0) < 0.001, "Crash_Sig[0]=42")
+      when .err(e)
+        t.fail("read Crash_Sig failed: #{e}")
+      end
+    end
+  end
+
+  # Verify CAN-FD bus extraction from MDF4 Zstd file
+  pcan = plat.join_path(dir, "canfd_bus.mf4")
+  fres = mr.open_mdf(pcan)
+  match fres
+  when .err(e)
+    t.fail("open canfd_bus failed: #{e}")
+  when .ok(fmdf)
+    defer fmdf.close()
+    xres = bx.extract_all_can_frames(fmdf)
+    match xres
+    when .err(e)
+      t.fail("extract_all_can_frames failed: #{e}")
+    when .ok(frames)
+      t.assert_eq_u64(frames.len.to_u64, 480, "480 CAN/CAN-FD frames extracted")
+      t.assert_eq_u64(frames[3].len.to_u64, 64, "CAN-FD payload length 64")
+      t.assert_eq_u64(frames[3].can_id.to_u64, 0x400, "extended ID 0x400")
+    end
+  end
+end

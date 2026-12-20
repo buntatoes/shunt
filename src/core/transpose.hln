@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# ASAM MDF4 DZBLOCK byte transposition and inverse transposition.
+# Rearranges rows*cols bytes column-major, copying trailing remainder verbatim.
+
+import "std/result"
+
+def transpose_bytes(src: Slice[U8], cols: Usize) -> Result[Array[U8], String]
+  if cols == 0
+    return Result[Array[U8], String].err("transpose column count must be > 0")
+  end
+  out = Array[U8].new()
+  n = src.len
+  rows = n / cols
+  rem_start = rows * cols
+  c: Usize = 0
+  while c < cols
+    r: Usize = 0
+    while r < rows
+      out.push(src[r * cols + c])
+      r += 1
+    end
+    c += 1
+  end
+  i = rem_start
+  while i < n
+    out.push(src[i])
+    i += 1
+  end
+  Result[Array[U8], String].ok(out)
+end
+
+def untranspose_bytes(src: Slice[U8], cols: Usize) -> Result[Array[U8], String]
+  if cols == 0
+    return Result[Array[U8], String].err("untranspose column count must be > 0")
+  end
+  n = src.len
+  rows = n / cols
+  rem_start = rows * cols
+  out = Array[U8].new()
+  # Fill placeholder bytes so we can scatter in row-major order.
+  k: Usize = 0
+  while k < n
+    out.push(0)
+    k += 1
+  end
+  sl = out.as_slice
+  c: Usize = 0
+  while c < cols
+    r: Usize = 0
+    while r < rows
+      sl[r * cols + c] = src[c * rows + r]
+      r += 1
+    end
+    c += 1
+  end
+  i = rem_start
+  while i < n
+    sl[i] = src[i]
+    i += 1
+  end
+  Result[Array[U8], String].ok(out)
+end

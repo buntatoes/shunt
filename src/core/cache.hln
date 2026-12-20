@@ -1,0 +1,100 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Bounded-memory LRU cache keyed by U64 file block offset for decompressed DZ chunks.
+
+class CacheEntry
+  key: U64
+  data: Array[U8]
+  stamp: U64
+
+  def initialize(key: U64, data: Array[U8], stamp: U64)
+    @key = key
+    @data = data
+    @stamp = stamp
+  end
+end
+
+class BlockCache
+  entries: Array[CacheEntry]
+  max_bytes: Usize
+  cur_bytes: Usize
+  clock: U64
+  hits: U64
+  misses: U64
+
+  def initialize(max_bytes: Usize = 134217728)
+    @entries = Array[CacheEntry].new()
+    @max_bytes = max_bytes
+    @cur_bytes = 0
+    @clock = 1
+    @hits = 0
+    @misses = 0
+  end
+
+  def get(key: U64) -> Array[U8]?
+    i: Usize = 0
+    while i < @entries.len
+      e = @entries[i]
+      if e.key == key
+        @clock += 1
+        e.stamp = @clock
+        @hits += 1
+        return e.data
+      end
+      i += 1
+    end
+    @misses += 1
+    nil
+  end
+
+  def put(key: U64, data: Array[U8]) -> Void
+    if data.len > @max_bytes
+      return
+    end
+    i: Usize = 0
+    while i < @entries.len
+      e = @entries[i]
+      if e.key == key
+        @cur_bytes -= e.data.len
+        e.data = data
+        @cur_bytes += data.len
+        @clock += 1
+        e.stamp = @clock
+        self.evict_over_budget()
+        return
+      end
+      i += 1
+    end
+    @clock += 1
+    @entries.push(CacheEntry.new(key, data, @clock))
+    @cur_bytes += data.len
+    self.evict_over_budget()
+  end
+
+  def evict_over_budget() -> Void
+    while @cur_bytes > @max_bytes and @entries.len > 0
+      victim_idx: Usize = 0
+      victim_stamp = @entries[0].stamp
+      i: Usize = 1
+      while i < @entries.len
+        if @entries[i].stamp < victim_stamp
+          victim_stamp = @entries[i].stamp
+          victim_idx = i
+        end
+        i += 1
+      end
+      @cur_bytes -= @entries[victim_idx].data.len
+      last_idx = @entries.len - 1
+      if victim_idx != last_idx
+        @entries[victim_idx] = @entries[last_idx]
+      end
+      _ = @entries.pop()
+    end
+  end
+
+  def clear() -> Void
+    @entries = Array[CacheEntry].new()
+    @cur_bytes = 0
+  end
+end

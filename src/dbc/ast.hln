@@ -1,0 +1,211 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Vector .dbc AST types (messages, signals, extended multiplexing, value tables, attributes).
+
+const dbc_val_int: U8 = 0
+const dbc_val_f32: U8 = 1
+const dbc_val_f64: U8 = 2
+
+struct DbcValEntry
+  raw_val: I64
+  label: String
+end
+
+struct DbcMuxRange
+  lo: U64
+  hi: U64
+end
+
+class DbcExtMux
+  switch_name: String
+  ranges: Array[DbcMuxRange]
+
+  def initialize(switch_name: String)
+    @switch_name = switch_name
+    @ranges = Array[DbcMuxRange].new()
+  end
+
+  def matches(val: U64) -> Bool
+    i: Usize = 0
+    while i < @ranges.len
+      if val >= @ranges[i].lo and val <= @ranges[i].hi
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+end
+
+class DbcSignal
+  name: String
+  start_bit: U32
+  bit_len: U32
+  is_intel: Bool
+  is_signed: Bool
+  val_type: U8
+  factor: F64
+  offset: F64
+  min_v: F64
+  max_v: F64
+  unit: String
+  comment: String
+  is_mux_switch: Bool
+  is_multiplexed: Bool
+  mux_value: U64
+  ext_mux: Array[DbcExtMux]
+  receivers: Array[String]
+  val_table: Array[DbcValEntry]
+
+  def initialize(name: String)
+    @name = name
+    @start_bit = 0
+    @bit_len = 1
+    @is_intel = true
+    @is_signed = false
+    @val_type = dbc_val_int
+    @factor = 1.0
+    @offset = 0.0
+    @min_v = 0.0
+    @max_v = 0.0
+    @unit = ""
+    @comment = ""
+    @is_mux_switch = false
+    @is_multiplexed = false
+    @mux_value = 0
+    @ext_mux = Array[DbcExtMux].new()
+    @receivers = Array[String].new()
+    @val_table = Array[DbcValEntry].new()
+  end
+
+  def lookup_val_label(raw: I64) -> String
+    i: Usize = 0
+    while i < @val_table.len
+      if @val_table[i].raw_val == raw
+        return @val_table[i].label
+      end
+      i += 1
+    end
+    ""
+  end
+end
+
+class DbcMessage
+  raw_id: U32
+  can_id: U32
+  is_ext: Bool
+  is_fd: Bool
+  name: String
+  dlc_bytes: U8
+  sender: String
+  comment: String
+  signals: Array[DbcSignal]
+
+  def initialize(raw_id: U32, name: String, dlc_bytes: U8, sender: String)
+    @raw_id = raw_id
+    @is_ext = (raw_id & 0x80000000) != 0
+    if @is_ext
+      @can_id = raw_id & 0x1FFFFFFF
+    else
+      @can_id = raw_id & 0x7FF
+    end
+    @is_fd = dlc_bytes > 8
+    @name = name
+    @dlc_bytes = dlc_bytes
+    @sender = sender
+    @comment = ""
+    @signals = Array[DbcSignal].new()
+  end
+
+  def find_signal(name: String) -> DbcSignal?
+    i: Usize = 0
+    while i < @signals.len
+      if @signals[i].name == name
+        return @signals[i]
+      end
+      i += 1
+    end
+    nil
+  end
+end
+
+class DbcAttribute
+  target_kind: String
+  attr_name: String
+  raw_id: U32
+  signal_name: String
+  value: String
+
+  def initialize(target_kind: String, attr_name: String, raw_id: U32, signal_name: String, value: String)
+    @target_kind = target_kind
+    @attr_name = attr_name
+    @raw_id = raw_id
+    @signal_name = signal_name
+    @value = value
+  end
+end
+
+class DbcDatabase
+  version: String
+  comment: String
+  nodes: Array[String]
+  messages: Array[DbcMessage]
+  attributes: Array[DbcAttribute]
+  bus_channel: U16
+  source_path: String
+
+  def initialize(source_path: String = "")
+    @version = ""
+    @comment = ""
+    @nodes = Array[String].new()
+    @messages = Array[DbcMessage].new()
+    @attributes = Array[DbcAttribute].new()
+    @bus_channel = 0
+    @source_path = source_path
+  end
+
+  def find_message(can_id: U32, is_ext: Bool) -> DbcMessage?
+    i: Usize = 0
+    while i < @messages.len
+      m = @messages[i]
+      if m.can_id == can_id and m.is_ext == is_ext
+        return m
+      end
+      i += 1
+    end
+    nil
+  end
+
+  def find_message_by_raw_id(raw_id: U32) -> DbcMessage?
+    i: Usize = 0
+    while i < @messages.len
+      if @messages[i].raw_id == raw_id
+        return @messages[i]
+      end
+      i += 1
+    end
+    nil
+  end
+
+  def find_message_by_name(name: String) -> DbcMessage?
+    i: Usize = 0
+    while i < @messages.len
+      if @messages[i].name == name
+        return @messages[i]
+      end
+      i += 1
+    end
+    nil
+  end
+
+  def total_signals() -> Usize
+    n: Usize = 0
+    i: Usize = 0
+    while i < @messages.len
+      n += @messages[i].signals.len
+      i += 1
+    end
+    n
+  end
+end

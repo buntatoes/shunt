@@ -1,0 +1,489 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Deterministic pure-H synthetic fixture generator producing:
+#   - bms_pack_v41.mf4      (MDF 4.10, 96 cells + 16 temps + pack V/I/SoC, Deflate/Transpose, EV/FH/AT/MD, CC, invalidation)
+#   - bms_adas_v43.mf4      (MDF 4.30, Zstd/LZ4 + Transpose, GD 430 & 499, column-oriented CG, compressed AT)
+#   - canfd_bus.mf4         (ASAM MDF4 CAN 2.0 & CAN-FD 64-byte bus logging)
+#   - ev_powertrain.dbc     (Intel/Motorola, signed/unsigned/F32/F64, standard & extended mux, VAL_, attrs)
+#   - unfinalized_crash.mf4 (UnFinMF crash-stopped fixture with truncated trailing chunk)
+
+import "std/result"
+import "std/fs" as fs
+import "std/math" as math
+import "os/platform" as plat
+import "core/binary" as bin
+import "mdf/types" as mt
+import "mdf/writer" as mw
+import "can/types" as cant
+
+def pad2(n: Usize) -> String
+  if n < 10
+    return "0#{n}"
+  end
+  "#{n}"
+end
+
+def pad3(n: Usize) -> String
+  if n < 10
+    return "00#{n}"
+  elsif n < 100
+    return "0#{n}"
+  end
+  "#{n}"
+end
+
+# Synthetic 96S pack current profile (A, +charge / -discharge) over 600 samples at 1 Hz.
+def synth_current_a(t_s: F64) -> F64
+  if t_s < 180.0
+    # CC charge at +45 A (0.75 C on 60 Ah pack)
+    return 45.0
+  elsif t_s < 260.0
+    # CV taper from 45 A down to 5 A
+    frac = (t_s - 180.0) / 80.0
+    return 45.0 - 40.0 * frac
+  elsif t_s < 320.0
+    # Rest
+    return 0.0
+  elsif t_s < 460.0
+    # Discharge step -60 A (1 C) with 10 s pulse dips to -90 A
+    phase = (t_s.to_i64 % 40)
+    if phase >= 15 and phase < 25
+      return -90.0
+    end
+    return -60.0
+  elsif t_s < 520.0
+    # Charge pulse +30 A
+    return 30.0
+  end
+  # Final rest
+  0.0
+end
+
+def generate_bms_pack_v41(path: String) -> Result[Bool, String]
+  b = mw.MdfBuilder.new(410, false)
+  base_ns: U64 = 1766000000000000000
+  hd_off = b.add_hd(0, 0, 0, 0, "", base_ns)
+  fh_off = b.add_fh("<FHcomment><TX>Generated synthetic 96S battery pack test log</TX><tool_id>shunt-gen</tool_id><tool_version>0.1.0</tool_version></FHcomment>")
+  b.set_link(hd_off.to_usize, 1, fh_off)
+  md_off = b.add_md("<HDcomment><TX>96S1P 60Ah NMC Pack CC-CV + Pulse Discharge</TX><common_properties><e name=\"pack_config\">96S1P</e><e name=\"nominal_ah\">60.0</e></common_properties></HDcomment>")
+  b.set_link(hd_off.to_usize, 5, md_off)
+
+  # Events marking phase transitions
+  ev4 = b.add_ev("Final_Rest", "Pack relaxation rest", 520.0, 0, 0)
+  ev3 = b.add_ev("Discharge_Pulse", "1C/1.5C discharge pulse profile", 320.0, 0, ev4)
+  ev2 = b.add_ev("Rest_After_Charge", "60s OCV rest", 260.0, 0, ev3)
+  ev1 = b.add_ev("CC_Charge_Start", "0.75C constant-current charge", 0.0, 0, ev2)
+  b.set_link(hd_off.to_usize, 4, ev1)
+
+  # Embedded attachment (test notes)
+  note = "pack=96S1P\ncapacity_ah=60.0\nweak_cell=42\n"
+  at_res = b.add_at_embedded("pack_notes.txt", "text/plain", "Fixture pack configuration", note.slice(0, note.len), false, 0)
+  match at_res
+  when .ok(at_off)
+    b.set_link(hd_off.to_usize, 3, at_off)
+  when .err(e)
+    return Result[Bool, String].err(e)
+  end
+
+  # DG0: 96 cell voltages (U16 mV -> CC linear 0.001 V/bit) + 16 temps (I16 0.1 C)
+  # + Pack_V (F32), Pack_I (F32), SoC (F32), algebraic test channel
+  # Record layout:
+  #   t (F64, 8B) + 96*U16 (192B) + 16*I16 (32B) + Pack_V/I/SoC (12B) + 1 inval byte = 245B
+  n_samples: Usize = 600
+  data_bytes: U32 = 244
+  inval_bytes: U32 = 1
+  rec_buf = Array[U8].new()
+  soc: F64 = 25.0
+  q_nom_ah: F64 = 60.0
+  i: Usize = 0
+  while i < n_samples
+    t_s = i.to_f64
+    cur = synth_current_a(t_s)
+    if i > 0
+      soc = soc + (cur * (1.0 / 3600.0) / q_nom_ah) * 100.0
+      if soc < 5.0
+        soc = 5.0
+      end
+      if soc > 100.0
+        soc = 100.0
+      end
+    end
+    ocv = 3.15 + 0.0098 * soc
+    v_pack: F64 = 0.0
+    bin.push_f64_le(rec_buf, t_s)
+    c: Usize = 0
+    while c < 96
+      r_cell = 0.0014 + (c % 7).to_f64 * 0.00004
+      # Intentional weak cell #42 (0-based 41): higher resistance & slight self-discharge drop
+      extra_drop = 0.0
+      if c == 41
+        r_cell = 0.0032
+        extra_drop = -0.025
+      end
+      vc = ocv + cur * r_cell + extra_drop
+      if vc < 2.5
+        vc = 2.5
+      end
+      if vc > 4.25
+        vc = 4.25
+      end
+      v_pack = v_pack + vc
+      mv = (vc * 1000.0 + 0.5).to_i64
+      if mv < 0
+        mv = 0
+      end
+      bin.push_u16_le(rec_buf, mv.to_u16)
+      c += 1
+    end
+    ti: Usize = 0
+    while ti < 16
+      heat = math.abs_f64(cur) * 0.14
+      hotspot = 0.0
+      if ti == 6
+        hotspot = 4.2
+      end
+      temp_c = 24.0 + heat * (0.4 + (t_s / 600.0) * 0.6) + (ti % 4).to_f64 * 0.5 + hotspot
+      raw_t = (temp_c * 10.0).to_i64
+      bin.push_u16_le(rec_buf, (raw_t & 0xFFFF).to_u16)
+      ti += 1
+    end
+    bin.push_f32_le(rec_buf, v_pack.to_f32)
+    bin.push_f32_le(rec_buf, cur.to_f32)
+    bin.push_f32_le(rec_buf, soc.to_f32)
+    # Mark Pack_I invalid at sample 150 (inval bit 0) to test invalidation gap handling
+    if i == 150
+      rec_buf.push(1)
+    else
+      rec_buf.push(0)
+    end
+    i += 1
+  end
+
+  dz_res = b.add_dz(rec_buf.as_slice, "DT", mt.mdf_dz_transpose_deflate, data_bytes + inval_bytes)
+  data_off: U64 = 0
+  match dz_res
+  when .err(e)
+    return Result[Bool, String].err(e)
+  when .ok(off)
+    data_off = off
+  end
+
+  cc_mv = b.add_cc_linear(0.0, 0.001, "V")
+  cc_tc = b.add_cc_linear(0.0, 0.1, "C")
+  cns = Array[U64].new()
+  cns.push(b.add_cn("t", "s", "Time", mt.mdf_cn_master, mt.mdf_sync_time, mt.mdf_dt_real_le, 0, 0, 64, mt.mdf_cn_f_monotonic, 0, 0, 0, 0, 0))
+  c: Usize = 0
+  while c < 96
+    nm = "Cell_#{pad3(c + 1)}_V"
+    cns.push(b.add_cn(nm, "V", "Cell voltage", mt.mdf_cn_fixed, mt.mdf_sync_none, mt.mdf_dt_uint_le, (8 + c * 2).to_u32, 0, 16, 0, 0, cc_mv, 0, 0, 0))
+    c += 1
+  end
+  ti: Usize = 0
+  while ti < 16
+    nm = "Temp_#{pad2(ti + 1)}_C"
+    cns.push(b.add_cn(nm, "C", "NTC probe", mt.mdf_cn_fixed, mt.mdf_sync_none, mt.mdf_dt_int_le, (200 + ti * 2).to_u32, 0, 16, 0, 0, cc_tc, 0, 0, 0))
+    ti += 1
+  end
+  cns.push(b.add_cn("Pack_V", "V", "Pack voltage", mt.mdf_cn_fixed, mt.mdf_sync_none, mt.mdf_dt_real_le, 232, 0, 32, 0, 0, 0, 0, 0, 0))
+  cns.push(b.add_cn("Pack_I", "A", "Pack current (+charge/-discharge)", mt.mdf_cn_fixed, mt.mdf_sync_none, mt.mdf_dt_real_le, 236, 0, 32, mt.mdf_cn_f_invalid_valid, 0, 0, 0, 0, 0))
+  cns.push(b.add_cn("SoC", "%", "State of charge", mt.mdf_cn_fixed, mt.mdf_sync_none, mt.mdf_dt_real_le, 240, 0, 32, 0, 0, 0, 0, 0, 0))
+
+  k: Usize = 0
+  while k + 1 < cns.len
+    b.set_link(cns[k].to_usize, 0, cns[k + 1])
+    k += 1
+  end
+  cg0 = b.add_cg(0, n_samples.to_u64, 0, data_bytes, inval_bytes, "BMS_96S", cns[0], 0)
+  dg0 = b.add_dg(cg0, data_off, 0)
+  b.set_link(hd_off.to_usize, 0, dg0)
+  plat.write_file_atomic(path, b.buf.as_slice)
+end
+
+def generate_bms_adas_v43(path: String) -> Result[Bool, String]
+  b = mw.MdfBuilder.new(430, false)
+  base_ns: U64 = 1766001000000000000
+  hd_off = b.add_hd(0, 0, 0, 0, "", base_ns)
+  fh_off = b.add_fh("<FHcomment><TX>MDF 4.30 fixture with Zstd, LZ4, Transpose, GD Guard, and column-oriented CG</TX></FHcomment>")
+  b.set_link(hd_off.to_usize, 1, fh_off)
+
+  # Zstd-compressed embedded attachment
+  att_txt = "MDF 4.30 Zstd compressed attachment payload repeated repeated repeated 1234567890"
+  at_res = b.add_at_embedded("meta_report.txt", "application/zstd", "Zstd compressed report", att_txt.slice(0, att_txt.len), true, 0)
+  match at_res
+  when .ok(at_off)
+    b.set_link(hd_off.to_usize, 3, at_off)
+  when .err(e)
+    return Result[Bool, String].err(e)
+  end
+
+  n_samples: Usize = 200
+  # DG0: Row-oriented, Zstd-compressed DZ wrapped in GD (version 430 - readable)
+  rec_z = Array[U8].new()
+  i: Usize = 0
+  while i < n_samples
+    t_s = i.to_f64 * 0.05
+    bin.push_f64_le(rec_z, t_s)
+    bin.push_f64_le(rec_z, 360.0 + math.sin_f64(t_s) * 8.5)
+    bin.push_f64_le(rec_z, math.cos_f64(t_s * 0.5) * 42.0)
+    i += 1
+  end
+  dz_z = b.add_dz(rec_z.as_slice, "DT", mt.mdf_dz_transpose_zstd, 24)
+  dz_z_off: U64 = 0
+  match dz_z
+  when .err(e)
+    return Result[Bool, String].err(e)
+  when .ok(off)
+    dz_z_off = off
+  end
+  gd430 = b.add_gd(dz_z_off, 430)
+  cz0 = b.add_cn("t", "s", "Time", mt.mdf_cn_master, mt.mdf_sync_time, mt.mdf_dt_real_le, 0, 0, 64, mt.mdf_cn_f_monotonic, 0, 0, 0, 0, 0)
+  cz1 = b.add_cn("HV_Bus_V", "V", "Zstd transposed HV bus voltage", mt.mdf_cn_fixed, mt.mdf_sync_none, mt.mdf_dt_real_le, 8, 0, 64, 0, 0, 0, 0, 0, 0)
+  cz2 = b.add_cn("HV_Bus_I", "A", "Zstd transposed HV bus current", mt.mdf_cn_fixed, mt.mdf_sync_none, mt.mdf_dt_real_le, 16, 0, 64, 0, 0, 0, 0, 0, 0)
+  b.set_link(cz0.to_usize, 0, cz1)
+  b.set_link(cz1.to_usize, 0, cz2)
+  cg0 = b.add_cg(0, n_samples.to_u64, 0, 24, 0, "Zstd_HV", cz0, 0)
+  dg0 = b.add_dg(cg0, gd430, 0)
+
+  # DG1: Column-oriented CG (MDF 4.2/4.3) with LZ4 + Transpose per-channel DZ blocks
+  col_t = Array[U8].new()
+  col_v = Array[U8].new()
+  j: Usize = 0
+  while j < n_samples
+    t_s = j.to_f64 * 0.1
+    bin.push_f64_le(col_t, t_s)
+    bin.push_f32_le(col_v, (4.05 - t_s * 0.01).to_f32)
+    j += 1
+  end
+  dz_lt = b.add_dz(col_t.as_slice, "DT", mt.mdf_dz_lz4, 8)
+  dz_lv = b.add_dz(col_v.as_slice, "DT", mt.mdf_dz_transpose_lz4, 4)
+  off_lt: U64 = 0
+  off_lv: U64 = 0
+  match dz_lt
+  when .err(e)
+    return Result[Bool, String].err(e)
+  when .ok(off)
+    off_lt = off
+  end
+  match dz_lv
+  when .err(e)
+    return Result[Bool, String].err(e)
+  when .ok(off)
+    off_lv = off
+  end
+  cl0 = b.add_cn("t", "s", "Column master time", mt.mdf_cn_master, mt.mdf_sync_time, mt.mdf_dt_real_le, 0, 0, 64, mt.mdf_cn_f_monotonic, 0, 0, 0, off_lt, 0)
+  cl1 = b.add_cn("Col_Cell_V", "V", "Column LZ4 transposed voltage", mt.mdf_cn_fixed, mt.mdf_sync_none, mt.mdf_dt_real_le, 0, 0, 32, 0, 0, 0, 0, off_lv, 0)
+  b.set_link(cl0.to_usize, 0, cl1)
+  cg1 = b.add_cg(0, n_samples.to_u64, mt.mdf_cg_f_column_oriented, 12, 0, "LZ4_Column", cl0, 0)
+  dg1 = b.add_dg(cg1, 0, 0)
+
+  # DG2: Future GD Guard Block requiring MDF 4.99 (must be safely skipped with warning!)
+  dummy_dt = b.add_dt("FUTURE".slice(0, 6))
+  gd499 = b.add_gd(dummy_dt, 499)
+  cf0 = b.add_cn("Future_Sig", "", "Guarded future block", mt.mdf_cn_fixed, mt.mdf_sync_none, mt.mdf_dt_real_le, 0, 0, 64, 0, 0, 0, 0, 0, 0)
+  cg2 = b.add_cg(0, 1, 0, 8, 0, "Future_Guarded", cf0, 0)
+  dg2 = b.add_dg(cg2, gd499, 0)
+
+  b.set_link(dg0.to_usize, 0, dg1)
+  b.set_link(dg1.to_usize, 0, dg2)
+  b.set_link(hd_off.to_usize, 0, dg0)
+  plat.write_file_atomic(path, b.buf.as_slice)
+end
+
+def generate_ev_powertrain_dbc(path: String) -> Result[Bool, String]
+  out = Array[U8].new()
+  bin.push_str_bytes(out, "VERSION \"\"\n\n")
+  bin.push_str_bytes(out, "NS_ :\n\tVAL_\n\tBA_DEF_\n\tBA_DEF_DEF_\n\tBA_\n\tSIG_VALTYPE_\n\tSG_MUL_VAL_\n\n")
+  bin.push_str_bytes(out, "BS_:\n\n")
+  bin.push_str_bytes(out, "BU_: BMS INV VCU CHG\n\n")
+  bin.push_str_bytes(out, "BO_ 256 BMS_PackStatus: 8 BMS\n")
+  bin.push_str_bytes(out, " SG_ Pack_V : 0|16@1+ (0.1,0) [0|1000] \"V\" VCU,CHG\n")
+  bin.push_str_bytes(out, " SG_ Pack_I : 16|16@1- (0.1,0) [-500|500] \"A\" VCU,CHG\n")
+  bin.push_str_bytes(out, " SG_ SoC : 32|8@1+ (0.5,0) [0|100] \"%\" VCU\n")
+  bin.push_str_bytes(out, " SG_ BMS_State : 40|4@1+ (1,0) [0|15] \"\" VCU\n")
+  bin.push_str_bytes(out, " SG_ Contactor_Closed : 44|1@1+ (1,0) [0|1] \"\" VCU\n\n")
+  bin.push_str_bytes(out, "BO_ 512 INV_MotorData: 8 INV\n")
+  bin.push_str_bytes(out, " SG_ Motor_RPM : 7|16@0- (1,0) [-20000|20000] \"rpm\" VCU\n")
+  bin.push_str_bytes(out, " SG_ Motor_Torque : 23|12@0- (0.5,0) [-1024|1023.5] \"Nm\" VCU\n\n")
+  bin.push_str_bytes(out, "BO_ 768 BMS_CellMux: 8 BMS\n")
+  bin.push_str_bytes(out, " SG_ Mux_Idx M : 0|8@1+ (1,0) [0|3] \"\" VCU\n")
+  bin.push_str_bytes(out, " SG_ Cell_01_V m0 : 8|16@1+ (0.001,0) [0|5] \"V\" VCU\n")
+  bin.push_str_bytes(out, " SG_ Cell_02_V m0 : 24|16@1+ (0.001,0) [0|5] \"V\" VCU\n")
+  bin.push_str_bytes(out, " SG_ Cell_03_V m1 : 8|16@1+ (0.001,0) [0|5] \"V\" VCU\n")
+  bin.push_str_bytes(out, " SG_ Cell_04_V m1 : 24|16@1+ (0.001,0) [0|5] \"V\" VCU\n")
+  bin.push_str_bytes(out, " SG_ Cell_Temp_Max m2 : 8|16@1- (0.1,0) [-40|125] \"C\" VCU\n\n")
+  bin.push_str_bytes(out, "BO_ 2147484672 BMS_FD_Telemetry: 64 BMS\n")
+  bin.push_str_bytes(out, " SG_ Pack_Energy_Wh : 0|32@1+ (1,0) [0|500000] \"Wh\" VCU\n")
+  bin.push_str_bytes(out, " SG_ Cell_Mean_F32 : 32|32@1- (1,0) [0|5] \"V\" VCU\n")
+  bin.push_str_bytes(out, " SG_ Isolation_kOhm : 64|64@1- (1,0) [0|100000] \"kOhm\" VCU\n")
+  bin.push_str_bytes(out, " SG_ FD_Mux M : 128|8@1+ (1,0) [0|10] \"\" VCU\n")
+  bin.push_str_bytes(out, " SG_ Ext_Band_V m0 : 136|16@1+ (0.001,0) [0|5] \"V\" VCU\n\n")
+  bin.push_str_bytes(out, "CM_ BO_ 256 \"Primary BMS pack status frame\";\n")
+  bin.push_str_bytes(out, "CM_ SG_ 256 Pack_I \"Signed pack current (+charge/-discharge)\";\n")
+  bin.push_str_bytes(out, "VAL_ 256 BMS_State 0 \"INIT\" 1 \"STANDBY\" 2 \"CHARGE\" 3 \"DISCHARGE\" 4 \"FAULT\" ;\n")
+  bin.push_str_bytes(out, "SIG_VALTYPE_ 2147484672 Cell_Mean_F32 : 1;\n")
+  bin.push_str_bytes(out, "SIG_VALTYPE_ 2147484672 Isolation_kOhm : 2;\n")
+  bin.push_str_bytes(out, "SG_MUL_VAL_ 2147484672 Ext_Band_V FD_Mux 0-3;\n")
+  bin.push_str_bytes(out, "BA_DEF_ BO_ \"VFrameFormat\" ENUM \"StandardCAN\",\"ExtendedCAN\",\"reserved\",\"J1939PG\",\"reserved\",\"reserved\",\"reserved\",\"reserved\",\"reserved\",\"reserved\",\"reserved\",\"reserved\",\"reserved\",\"reserved\",\"StandardCAN_FD\",\"ExtendedCAN_FD\";\n")
+  bin.push_str_bytes(out, "BA_DEF_DEF_ \"VFrameFormat\" \"StandardCAN\";\n")
+  bin.push_str_bytes(out, "BA_ \"VFrameFormat\" BO_ 2147484672 15;\n")
+  plat.write_file_atomic(path, out.as_slice)
+end
+
+def generate_canfd_bus_mf4(path: String) -> Result[Bool, String]
+  frames = Array[cant.CanFrame].new()
+  base_ns: I64 = 1766002000000000000
+  step: I64 = 0
+  while step < 120
+    t_ns = base_ns + step * 50000000
+    t_s = step.to_f64 * 0.05
+    # 0x100 BMS_PackStatus (Intel)
+    f0 = cant.can_frame_empty()
+    f0.timestamp_ns = t_ns
+    f0.can_id = 0x100
+    f0.bus = 0
+    f0.dlc = 8
+    f0.len = 8
+    f0.flags = 0
+    pv_raw = ((360.0 + math.sin_f64(t_s) * 6.0) * 10.0).to_i64.to_u64
+    pi_raw = ((math.cos_f64(t_s) * 40.0) * 10.0).to_i64
+    soc_raw = ((55.0 + t_s * 1.5) * 2.0).to_i64.to_u64
+    d0 = f0.data.as_slice
+    bin.pack_bits_intel(d0, 0, 16, pv_raw)
+    bin.pack_bits_intel(d0, 16, 16, bitcast[U64](pi_raw) & 0xFFFF)
+    bin.pack_bits_intel(d0, 32, 8, soc_raw)
+    state_v: U64 = 2
+    if pi_raw < 0
+      state_v = 3
+    end
+    bin.pack_bits_intel(d0, 40, 4, state_v)
+    bin.pack_bits_intel(d0, 44, 1, 1)
+    frames.push(f0)
+
+    # 0x200 INV_MotorData (Motorola sawtooth)
+    f1 = cant.can_frame_empty()
+    f1.timestamp_ns = t_ns + 10000000
+    f1.can_id = 0x200
+    f1.bus = 0
+    f1.dlc = 8
+    f1.len = 8
+    rpm = (2500.0 + math.sin_f64(t_s) * 1200.0).to_i64
+    tq = ((120.0 + math.cos_f64(t_s) * 45.0) * 2.0).to_i64
+    d1 = f1.data.as_slice
+    bin.pack_bits_motorola(d1, 7, 16, bitcast[U64](rpm) & 0xFFFF)
+    bin.pack_bits_motorola(d1, 23, 12, bitcast[U64](tq) & 0xFFF)
+    frames.push(f1)
+
+    # 0x300 BMS_CellMux (multiplexed m0/m1/m2)
+    f2 = cant.can_frame_empty()
+    f2.timestamp_ns = t_ns + 20000000
+    f2.can_id = 0x300
+    f2.bus = 0
+    f2.dlc = 8
+    f2.len = 8
+    mux = (step % 3).to_u64
+    d2 = f2.data.as_slice
+    bin.pack_bits_intel(d2, 0, 8, mux)
+    if mux == 0
+      bin.pack_bits_intel(d2, 8, 16, 3780 + (step % 5).to_u64)
+      bin.pack_bits_intel(d2, 24, 16, 3792)
+    elsif mux == 1
+      bin.pack_bits_intel(d2, 8, 16, 3745)
+      bin.pack_bits_intel(d2, 24, 16, 3790)
+    else
+      bin.pack_bits_intel(d2, 8, 16, 345)
+    end
+    frames.push(f2)
+
+    # 0x400 Extended 29-bit CAN-FD 64-byte frame with BRS, F32, F64, extended mux
+    f3 = cant.can_frame_empty()
+    f3.timestamp_ns = t_ns + 30000000
+    f3.can_id = 0x400
+    f3.bus = 0
+    f3.dlc = 15
+    f3.len = 64
+    f3.flags = cant.can_flag_ext | cant.can_flag_fd | cant.can_flag_brs
+    d3 = f3.data.as_slice
+    bin.pack_bits_intel(d3, 0, 32, (48250 + step * 5).to_u64)
+    mean_v: F32 = (3.78 + math.sin_f64(t_s) * 0.04).to_f32
+    bin.pack_bits_intel(d3, 32, 32, bitcast[U32](mean_v).to_u64)
+    iso: F64 = 12500.5 - step.to_f64 * 2.0
+    bin.pack_bits_intel(d3, 64, 64, bitcast[U64](iso))
+    bin.pack_bits_intel(d3, 128, 8, (step % 4).to_u64)
+    bin.pack_bits_intel(d3, 136, 16, 3810)
+    frames.push(f3)
+
+    step += 1
+  end
+  mw.write_can_frames_to_mdf4(path, frames.as_slice, mw.MdfWriteOptions.new(430, "zstd", false, "CAN-FD fixture"))
+end
+
+def generate_unfinalized_crash_mf4(path: String) -> Result[Bool, String]
+  b = mw.MdfBuilder.new(410, true)
+  hd_off = b.add_hd(0, 0, 0, 0, "", 1766003000000000000)
+  rec = Array[U8].new()
+  i: Usize = 0
+  while i < 10
+    bin.push_f64_le(rec, i.to_f64 * 0.1)
+    bin.push_f64_le(rec, 42.0 + i.to_f64)
+    i += 1
+  end
+  dt_off = b.add_dt(rec.as_slice)
+  c0 = b.add_cn("t", "s", "Time", mt.mdf_cn_master, mt.mdf_sync_time, mt.mdf_dt_real_le, 0, 0, 64, mt.mdf_cn_f_monotonic, 0, 0, 0, 0, 0)
+  c1 = b.add_cn("Crash_Sig", "V", "Signal", mt.mdf_cn_fixed, mt.mdf_sync_none, mt.mdf_dt_real_le, 8, 0, 64, 0, 0, 0, 0, 0, 0)
+  b.set_link(c0.to_usize, 0, c1)
+  cg = b.add_cg(0, 10, 0, 16, 0, "Unfin_DG", c0, 0)
+  dg = b.add_dg(cg, dt_off, 0)
+  b.set_link(hd_off.to_usize, 0, dg)
+  # Move the DT block to the tail and truncate 3 bytes to simulate mid-record power loss.
+  b2 = mw.MdfBuilder.new(410, true)
+  hd2 = b2.add_hd(0, 0, 0, 0, "", 1766003000000000000)
+  t0 = b2.add_cn("t", "s", "Time", mt.mdf_cn_master, mt.mdf_sync_time, mt.mdf_dt_real_le, 0, 0, 64, mt.mdf_cn_f_monotonic, 0, 0, 0, 0, 0)
+  t1 = b2.add_cn("Crash_Sig", "V", "Signal", mt.mdf_cn_fixed, mt.mdf_sync_none, mt.mdf_dt_real_le, 8, 0, 64, 0, 0, 0, 0, 0, 0)
+  b2.set_link(t0.to_usize, 0, t1)
+  cg2 = b2.add_cg(0, 10, 0, 16, 0, "Unfin_DG", t0, 0)
+  dg2 = b2.add_dg(cg2, 0, 0)
+  b2.set_link(hd2.to_usize, 0, dg2)
+  dt2 = b2.add_dt(rec.as_slice)
+  b2.set_link(dg2.to_usize, 2, dt2)
+  _ = dt_off
+  _ = dg
+  plat.write_file_atomic(path, b2.buf.as_slice.slice(0, b2.buf.len - 3))
+end
+
+def generate_all_fixtures(dir: String) -> Result[Bool, String]
+  if !fs.mkdir_all(dir)
+    return Result[Bool, String].err("failed to create fixture dir: #{dir}")
+  end
+  r1 = generate_bms_pack_v41(plat.join_path(dir, "bms_pack_v41.mf4"))
+  match r1
+  when .err(e)
+    return Result[Bool, String].err("bms_pack_v41: #{e}")
+  when .ok(_)
+  end
+  r2 = generate_bms_adas_v43(plat.join_path(dir, "bms_adas_v43.mf4"))
+  match r2
+  when .err(e)
+    return Result[Bool, String].err("bms_adas_v43: #{e}")
+  when .ok(_)
+  end
+  r3 = generate_ev_powertrain_dbc(plat.join_path(dir, "ev_powertrain.dbc"))
+  match r3
+  when .err(e)
+    return Result[Bool, String].err("ev_powertrain.dbc: #{e}")
+  when .ok(_)
+  end
+  r4 = generate_canfd_bus_mf4(plat.join_path(dir, "canfd_bus.mf4"))
+  match r4
+  when .err(e)
+    return Result[Bool, String].err("canfd_bus.mf4: #{e}")
+  when .ok(_)
+  end
+  r5 = generate_unfinalized_crash_mf4(plat.join_path(dir, "unfinalized_crash.mf4"))
+  match r5
+  when .err(e)
+    return Result[Bool, String].err("unfinalized_crash.mf4: #{e}")
+  when .ok(_)
+  end
+  Result[Bool, String].ok(true)
+end

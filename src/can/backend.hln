@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Live CAN capture configuration and runtime telemetry counters.
+
+struct LiveStats
+  frames_rx: U64
+  frames_dropped: U64
+  bytes_recorded: U64
+  fps_estimate: F64
+  is_running: Bool
+  is_recording: Bool
+  source_name: String
+end
+
+def live_stats_empty() -> LiveStats
+  LiveStats.new(0, 0, 0, 0.0, false, false, "none")
+end

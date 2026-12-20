@@ -1,0 +1,120 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Minimal Apache Thrift Compact Protocol encoder for Parquet v2 headers & footers.
+
+const t_bool_true: U8 = 1
+const t_bool_false: U8 = 2
+const t_i8: U8 = 3
+const t_i16: U8 = 4
+const t_i32: U8 = 5
+const t_i64: U8 = 6
+const t_double: U8 = 7
+const t_binary: U8 = 8
+const t_list: U8 = 9
+const t_struct: U8 = 12
+
+class ThriftWriter
+  buf: Array[U8]
+  last_field_id: I32
+  field_stack: Array[I32]
+
+  def initialize()
+    @buf = Array[U8].new()
+    @last_field_id = 0
+    @field_stack = Array[I32].new()
+  end
+
+  def write_uvarint(val: U64) -> Void
+    v = val
+    while (v & 0xFFFFFFFFFFFFFF80) != 0
+      @buf.push(((v & 0x7F) | 0x80).to_u8)
+      v = v >> 7
+    end
+    @buf.push((v & 0x7F).to_u8)
+  end
+
+  def write_zigzag_i32(val: I32) -> Void
+    zz = ((val << 1) ^ (val >> 31)).to_u32
+    self.write_uvarint(zz.to_u64)
+  end
+
+  def write_zigzag_i64(val: I64) -> Void
+    zz = bitcast[U64]((val << 1) ^ (val >> 63))
+    self.write_uvarint(zz)
+  end
+
+  def begin_struct() -> Void
+    @field_stack.push(@last_field_id)
+    @last_field_id = 0
+  end
+
+  def end_struct() -> Void
+    @buf.push(0)
+    prev = @field_stack.pop()
+    if prev != nil
+      @last_field_id = prev
+    else
+      @last_field_id = 0
+    end
+  end
+
+  def write_field_header(field_id: I32, type_id: U8) -> Void
+    delta = field_id - @last_field_id
+    if delta > 0 and delta <= 15
+      @buf.push(((delta.to_u8 << 4) | (type_id & 0x0F)))
+    else
+      @buf.push(type_id & 0x0F)
+      self.write_zigzag_i32(field_id)
+    end
+    @last_field_id = field_id
+  end
+
+  def write_i32_field(field_id: I32, val: I32) -> Void
+    self.write_field_header(field_id, t_i32)
+    self.write_zigzag_i32(val)
+  end
+
+  def write_i64_field(field_id: I32, val: I64) -> Void
+    self.write_field_header(field_id, t_i64)
+    self.write_zigzag_i64(val)
+  end
+
+  def write_bytes_raw(data: Slice[U8]) -> Void
+    self.write_uvarint(data.len.to_u64)
+    i: Usize = 0
+    while i < data.len
+      @buf.push(data[i])
+      i += 1
+    end
+  end
+
+  def write_string_raw(s: String) -> Void
+    self.write_bytes_raw(s.slice(0, s.len))
+  end
+
+  def write_string_field(field_id: I32, s: String) -> Void
+    self.write_field_header(field_id, t_binary)
+    self.write_string_raw(s)
+  end
+
+  def write_binary_field(field_id: I32, data: Slice[U8]) -> Void
+    self.write_field_header(field_id, t_binary)
+    self.write_bytes_raw(data)
+  end
+
+  def write_list_header(field_id: I32, elem_type: U8, count: Usize) -> Void
+    self.write_field_header(field_id, t_list)
+    if count < 15
+      @buf.push((count.to_u8 << 4) | (elem_type & 0x0F))
+    else
+      @buf.push(0xF0 | (elem_type & 0x0F))
+      self.write_uvarint(count.to_u64)
+    end
+  end
+
+  def write_struct_field(field_id: I32) -> Void
+    self.write_field_header(field_id, t_struct)
+    self.begin_struct()
+  end
+end

@@ -1,0 +1,170 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Battery-lab tab: KPI cards, interactive 96-cell voltage heatmap, NTC temp grid,
+# and clickable charge/discharge/rest cycle summary table.
+
+import "std/math" as math
+import "hlgraphics/color" as col
+import "hlgraphics/canvas" as cv
+import "hlgui/src/ui" as ui
+import "battery/metrics" as bm
+import "battery/cycles" as cyc
+import "ui/theme" as th
+import "ui/state" as st_mod
+
+def draw_kpi_card(c: Ptr[cv.Canvas], r: cv.Rect, title: String, val: String, accent: col.Color, thm: col.Theme) -> Void
+  cv.canvas_fill_rounded_rect(c, r, 6, thm.panel_bg, 1, thm.panel_border)
+  cv.canvas_fill_rect(c, cv.Rect.new(r.x + 1, r.y + 6, 3, r.h - 12), accent)
+  cv.canvas_draw_text_px(c, r.x + 10, r.y + 7, title, 10, false, thm.text_muted)
+  cv.canvas_draw_text_px(c, r.x + 10, r.y + 23, val, 15, true, thm.text)
+end
+
+def draw_battery_tab(u: ui.Ui, app: st_mod.AppState, height: I32) -> Void
+  _ = height
+  snap = bm.snapshot_at_time(app.series, app.pack_map, app.pack_profile, app.cursor_a_s)
+  kp = app.kpis
+
+  # KPI Strip
+  kv = u.viewport_box(0, 52)
+  c = &u.canvas
+  n_cards: I32 = 6
+  gap: I32 = 8
+  cw = (kv.w - gap * (n_cards - 1)) / n_cards
+  if cw < 80
+    cw = 80
+  end
+  draw_kpi_card(c, cv.Rect.new(kv.x, kv.y, cw, 48), "PACK V / I (t=#{th.fmt_f64(app.cursor_a_s, 0)}s)", "#{th.fmt_f64(snap.pack_v, 1)}V  #{th.fmt_f64(snap.pack_i, 1)}A", u.theme.accent, u.theme)
+  draw_kpi_card(c, cv.Rect.new(kv.x + (cw + gap) * 1, kv.y, cw, 48), "POWER / C-RATE", "#{th.fmt_f64(snap.power_kw, 1)}kW  #{th.fmt_f64(snap.c_rate, 2)}C", u.theme.warning, u.theme)
+  draw_kpi_card(c, cv.Rect.new(kv.x + (cw + gap) * 2, kv.y, cw, 48), "CELL SPREAD (MAX)", "#{th.fmt_f64(snap.v_spread_mv, 0)}mV (#{th.fmt_f64(kp.max_spread_mv, 0)})", u.theme.danger, u.theme)
+  draw_kpi_card(c, cv.Rect.new(kv.x + (cw + gap) * 3, kv.y, cw, 48), "TEMP MAX / dT", "#{th.fmt_f64(snap.t_max, 1)}C  d#{th.fmt_f64(snap.t_spread_c, 1)}C", col.rgb(251, 146, 60), u.theme)
+  draw_kpi_card(c, cv.Rect.new(kv.x + (cw + gap) * 4, kv.y, cw, 48), "Ah IN / OUT (CE)", "#{th.fmt_f64(kp.ah_charge, 2)} / #{th.fmt_f64(kp.ah_discharge, 2)} (#{th.fmt_f64(kp.coulombic_eff_pct, 0)}%)", u.theme.success, u.theme)
+  draw_kpi_card(c, cv.Rect.new(kv.x + (cw + gap) * 5, kv.y, cw, 48), "WEAKEST / R_INT", "C#{kp.weakest_cell_1based}  #{th.fmt_f64(kp.r_int_mohm_est, 1)}mOhm", col.rgb(167, 139, 250), u.theme)
+
+  # Cell Voltage Heatmap Grid (click any cell to toggle on Waveforms!)
+  hm_vp = u.viewport_box(0, 198)
+  cv.canvas_fill_rounded_rect(c, hm_vp, 8, u.theme.input_bg, 1, u.theme.panel_border)
+  cv.canvas_draw_text_px(c, hm_vp.x + 12, hm_vp.y + 8, "Cell Voltages at Cursor A (#{snap.cell_voltages.len} cells, mean=#{th.fmt_f64(snap.v_mean, 3)}V) — click cell to toggle trace", 11, true, u.theme.text)
+  if snap.cell_voltages.len == 0
+    cv.canvas_draw_text_px(c, hm_vp.x + 12, hm_vp.y + 42, "No cell voltage channels detected in current file.", 12, false, u.theme.text_muted)
+  else
+    cols_n: I32 = 16
+    if snap.cell_voltages.len < 16
+      cols_n = snap.cell_voltages.len.to_i32
+    end
+    rows_n = (snap.cell_voltages.len.to_i32 + cols_n - 1) / cols_n
+    if rows_n < 1
+      rows_n = 1
+    end
+    gx0 = hm_vp.x + 10
+    gy0 = hm_vp.y + 28
+    gw = hm_vp.w - 20
+    gh = hm_vp.h - 38
+    cell_w = (gw - (cols_n - 1) * 3) / cols_n
+    cell_h = (gh - (rows_n - 1) * 3) / rows_n
+    if cell_h > 26
+      cell_h = 26
+    end
+    ci: Usize = 0
+    while ci < snap.cell_voltages.len
+      col_i = ci.to_i32 % cols_n
+      row_i = ci.to_i32 / cols_n
+      cx = gx0 + col_i * (cell_w + 3)
+      cy = gy0 + row_i * (cell_h + 3)
+      r = cv.Rect.new(cx, cy, cell_w, cell_h)
+      v = snap.cell_voltages[ci]
+      bg = th.cell_voltage_heat_color(v, snap.v_mean, app.pack_profile.cell_v_min_warn, app.pack_profile.cell_v_max_warn)
+      bcol = bg
+      bw: I32 = 0
+      if ci.to_i32 == snap.weak_cell_idx
+        bcol = col.rgb(255, 255, 255)
+        bw = 2
+      elsif ci < app.pack_map.cell_voltage_indices.len and app.series[app.pack_map.cell_voltage_indices[ci]].visible
+        bcol = u.theme.accent
+        bw = 2
+      end
+      cv.canvas_fill_rounded_rect(c, r, 3, bg, bw, bcol)
+      if cell_w >= 40 and cell_h >= 20
+        lbl = "#{ci + 1}"
+        cv.canvas_draw_text_px(c, cx + 3, cy + 2, lbl, 9, true, col.rgb(12, 16, 22))
+        cv.canvas_draw_text_px(c, cx + 3, cy + 12, th.fmt_f64(v, 3), 9, false, col.rgb(245, 248, 252))
+      end
+      # Click cell to toggle its trace visibility
+      if u.input.mouse_pressed and u.input.mouse_x >= cx and u.input.mouse_x <= cx + cell_w and u.input.mouse_y >= cy and u.input.mouse_y <= cy + cell_h
+        if ci < app.pack_map.cell_voltage_indices.len
+          si = app.pack_map.cell_voltage_indices[ci]
+          app.series[si].visible = !app.series[si].visible
+          app.show_toast("Toggled #{app.series[si].name} trace", false)
+        end
+      end
+      ci += 1
+    end
+  end
+
+  # Temperature Probe Strip
+  tp_vp = u.viewport_box(0, 56)
+  cv.canvas_fill_rounded_rect(c, tp_vp, 8, u.theme.input_bg, 1, u.theme.panel_border)
+  cv.canvas_draw_text_px(c, tp_vp.x + 12, tp_vp.y + 6, "Module / NTC Temperatures (#{snap.cell_temps.len} probes)", 11, true, u.theme.text)
+  if snap.cell_temps.len > 0
+    tn = snap.cell_temps.len.to_i32
+    tw = (tp_vp.w - 20 - (tn - 1) * 3) / tn
+    if tw < 24
+      tw = 24
+    end
+    ti: Usize = 0
+    while ti < snap.cell_temps.len
+      tx = tp_vp.x + 10 + ti.to_i32 * (tw + 3)
+      ty = tp_vp.y + 24
+      tv = snap.cell_temps[ti]
+      tcol = th.temp_heat_color(tv)
+      bw: I32 = 0
+      bcol = tcol
+      if ti.to_i32 == snap.hot_probe_idx
+        bcol = col.rgb(255, 255, 255)
+        bw = 2
+      end
+      cv.canvas_fill_rounded_rect(c, cv.Rect.new(tx, ty, tw, 30), 4, tcol, bw, bcol)
+      if tw >= 38
+        cv.canvas_draw_text_px(c, tx + 3, ty + 3, "T#{ti + 1}", 9, true, col.rgb(12, 16, 22))
+        cv.canvas_draw_text_px(c, tx + 3, ty + 14, "#{th.fmt_f64(tv, 1)}", 9, false, col.rgb(248, 250, 252))
+      end
+      ti += 1
+    end
+  end
+
+  # Cycle Segmentation Table (click row to zoom Waveforms to cycle!)
+  cols = Array[ui.TableColumn].new()
+  cols.push(ui.TableColumn.new("#", 38, false))
+  cols.push(ui.TableColumn.new("Phase", 110, false))
+  cols.push(ui.TableColumn.new("Window (s)", 130, false))
+  cols.push(ui.TableColumn.new("Dur (s)", 75, false))
+  cols.push(ui.TableColumn.new("dAh", 70, false))
+  cols.push(ui.TableColumn.new("dWh", 80, false))
+  cols.push(ui.TableColumn.new("Peak C", 70, false))
+  rows = Array[Array[String]].new()
+  i: Usize = 0
+  while i < app.cycles.len
+    cy = app.cycles[i]
+    r = Array[String].new()
+    r.push("#{cy.index}")
+    r.push(cyc.cycle_phase_name(cy.phase))
+    r.push("#{th.fmt_f64(cy.t_start_s, 0)} - #{th.fmt_f64(cy.t_end_s, 0)}")
+    r.push(th.fmt_f64(cy.duration_s, 1))
+    r.push(th.fmt_f64(cy.ah_delta, 2))
+    r.push(th.fmt_f64(cy.wh_delta, 1))
+    r.push(th.fmt_f64(cy.peak_c_rate, 2))
+    rows.push(r)
+    i += 1
+  end
+  tres = u.table("cycle_table", cols, rows, app.selected_cycle_idx, 198)
+  if tres.clicked and tres.selected_row >= 0 and tres.selected_row.to_usize < app.cycles.len
+    app.selected_cycle_idx = tres.selected_row
+    cy = app.cycles[tres.selected_row.to_usize]
+    app.view_t_min = cy.t_start_s
+    app.view_t_max = cy.t_end_s
+    app.cursor_a_s = cy.t_start_s
+    app.cursor_b_s = cy.t_end_s
+    app.active_tab = 0
+    app.show_toast("Zoomed to cycle ##{cy.index} (#{cyc.cycle_phase_name(cy.phase)})", false)
+  end
+end

@@ -1,0 +1,161 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Battery-pack channel auto-discovery and TOML pack profile configuration.
+
+import "std/str" as str
+import "std/fs" as fs
+import "std/toml" as toml
+import "std/result"
+import "core/signal" as sig
+
+class BatteryProfile
+  name: String
+  nominal_capacity_ah: F64
+  series_count: I32
+  parallel_count: I32
+  # +1.0 => positive current is charging; -1.0 => positive current is discharging
+  charge_sign: F64
+  cell_v_min_warn: F64
+  cell_v_max_warn: F64
+  cell_t_max_warn: F64
+  rest_current_a: F64
+  max_dt_gap_s: F64
+
+  def initialize()
+    @name = "Default NMC Pack"
+    @nominal_capacity_ah = 60.0
+    @series_count = 96
+    @parallel_count = 1
+    @charge_sign = 1.0
+    @cell_v_min_warn = 2.8
+    @cell_v_max_warn = 4.2
+    @cell_t_max_warn = 55.0
+    @rest_current_a = 1.0
+    @max_dt_gap_s = 10.0
+  end
+end
+
+class PackChannelMap
+  cell_voltage_indices: Array[Usize]
+  cell_temp_indices: Array[Usize]
+  pack_v_idx: I32
+  pack_i_idx: I32
+  soc_idx: I32
+  soh_idx: I32
+
+  def initialize()
+    @cell_voltage_indices = Array[Usize].new()
+    @cell_temp_indices = Array[Usize].new()
+    @pack_v_idx = -1
+    @pack_i_idx = -1
+    @soc_idx = -1
+    @soh_idx = -1
+  end
+
+  def has_pack_data() -> Bool
+    @cell_voltage_indices.len > 0 or @pack_v_idx >= 0 or @pack_i_idx >= 0
+  end
+end
+
+def to_lower_ascii(s: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c >= 65 and c <= 90
+      c = c + 32
+    end
+    out.push(c)
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def contains_str(hay: String, needle: String) -> Bool
+  str.index_of(hay, needle) != nil
+end
+
+def auto_discover_pack(series_list: Array[sig.SignalSeries]) -> PackChannelMap
+  pm = PackChannelMap.new()
+  i: Usize = 0
+  while i < series_list.len
+    s = series_list[i]
+    low = to_lower_ascii(s.name)
+    ulow = to_lower_ascii(s.unit)
+    if (contains_str(low, "cell_") and contains_str(low, "_v")) or (contains_str(low, "bmu") and contains_str(low, "_v"))
+      pm.cell_voltage_indices.push(i)
+    elsif contains_str(low, "temp_") or contains_str(low, "ntc_") or contains_str(low, "t_cell")
+      pm.cell_temp_indices.push(i)
+    elsif low == "pack_v" or low == "hv_bus_v" or low == "batt_v" or (contains_str(low, "pack") and contains_str(low, "volt"))
+      if pm.pack_v_idx < 0
+        pm.pack_v_idx = i.to_i32
+      end
+    elsif low == "pack_i" or low == "hv_bus_i" or low == "batt_i" or (contains_str(low, "pack") and contains_str(low, "curr"))
+      if pm.pack_i_idx < 0
+        pm.pack_i_idx = i.to_i32
+      end
+    elsif low == "soc" or low == "pack_soc" or contains_str(low, "state_of_charge")
+      if pm.soc_idx < 0
+        pm.soc_idx = i.to_i32
+      end
+    elsif low == "soh" or low == "pack_soh" or contains_str(low, "state_of_health")
+      if pm.soh_idx < 0
+        pm.soh_idx = i.to_i32
+      end
+    elsif ulow == "v" and contains_str(low, "cell") and !contains_str(low, "mean") and !contains_str(low, "min") and !contains_str(low, "max")
+      pm.cell_voltage_indices.push(i)
+    elsif (ulow == "c" or ulow == "degc") and contains_str(low, "temp")
+      pm.cell_temp_indices.push(i)
+    end
+    i += 1
+  end
+  pm
+end
+
+def load_battery_profile_toml(path: String) -> Result[BatteryProfile, String]
+  text = fs.read_file(path)
+  if text == nil
+    return Result[BatteryProfile, String].err("failed to read battery profile: #{path}")
+  end
+  tres = toml.parse(text)
+  match tres
+  when .err(e)
+    return Result[BatteryProfile, String].err("invalid TOML profile: #{e}")
+  when .ok(doc)
+    bp = BatteryProfile.new()
+    nm = toml.get_str(doc, "name")
+    if nm != nil
+      bp.name = nm
+    end
+    cap = toml.get_f64(doc, "nominal_capacity_ah")
+    if cap != nil
+      bp.nominal_capacity_ah = cap
+    end
+    cs = toml.get_f64(doc, "charge_sign")
+    if cs != nil
+      if cs < 0.0
+        bp.charge_sign = -1.0
+      else
+        bp.charge_sign = 1.0
+      end
+    end
+    vmin = toml.get_f64(doc, "cell_v_min_warn")
+    if vmin != nil
+      bp.cell_v_min_warn = vmin
+    end
+    vmax = toml.get_f64(doc, "cell_v_max_warn")
+    if vmax != nil
+      bp.cell_v_max_warn = vmax
+    end
+    tmax = toml.get_f64(doc, "cell_t_max_warn")
+    if tmax != nil
+      bp.cell_t_max_warn = tmax
+    end
+    rest_a = toml.get_f64(doc, "rest_current_a")
+    if rest_a != nil
+      bp.rest_current_a = rest_a
+    end
+    Result[BatteryProfile, String].ok(bp)
+  end
+end

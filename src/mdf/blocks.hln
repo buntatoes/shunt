@@ -1,0 +1,258 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Bounds-checked MDF4 block header, link-array, cycle-check, and TX/MD XML parsers.
+
+import "std/result"
+import "hl_xml/src/lib" as xml
+import "os/platform" as plat
+import "core/binary" as bin
+import "mdf/types" as mt
+
+class OffsetSet
+  offsets: Array[U64]
+
+  def initialize()
+    @offsets = Array[U64].new()
+  end
+
+  def contains(off: U64) -> Bool
+    i: Usize = 0
+    while i < @offsets.len
+      if @offsets[i] == off
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+
+  def insert_unique(off: U64) -> Bool
+    if self.contains(off)
+      return false
+    end
+    @offsets.push(off)
+    true
+  end
+end
+
+def parse_id_block(fv: plat.FileView) -> Result[mt.MdfIdBlock, String]
+  if fv.size < 64
+    return Result[mt.MdfIdBlock, String].err("file smaller than 64-byte MDF4 IDBLOCK")
+  end
+  raw_res = fv.read_range(0, 64)
+  raw = Array[U8].new()
+  match raw_res
+  when .err(e)
+    return Result[mt.MdfIdBlock, String].err(e)
+  when .ok(arr)
+    raw = arr
+  end
+  sl = raw.as_slice
+  id_blk = mt.MdfIdBlock.new()
+  id_blk.id_file = bin.read_c_str_trim(sl.slice(0, 8))
+  # Valid finalized prefix is "MDF", unfinalized crash-safe prefix is "UnFinMF"
+  if id_blk.id_file != "MDF" and id_blk.id_file != "UnFinMF"
+    return Result[mt.MdfIdBlock, String].err("not an ASAM MDF file (id='#{id_blk.id_file}')")
+  end
+  id_blk.version_str = bin.read_c_str_trim(sl.slice(8, 16))
+  id_blk.program_id = bin.read_c_str_trim(sl.slice(16, 24))
+  id_blk.version = bin.get_u16_le(sl, 28)
+  id_blk.unfin_flags = bin.get_u16_le(sl, 60)
+  id_blk.custom_unfin_flags = bin.get_u16_le(sl, 62)
+  if id_blk.version < 400 or id_blk.version >= 500
+    return Result[mt.MdfIdBlock, String].err("unsupported MDF version #{id_blk.version} (expected 4.x)")
+  end
+  Result[mt.MdfIdBlock, String].ok(id_blk)
+end
+
+def read_block_header(fv: plat.FileView, offset: U64, allow_unfin: Bool = false) -> Result[mt.MdfBlockHeader, String]
+  if offset == 0
+    return Result[mt.MdfBlockHeader, String].err("null block offset")
+  end
+  if (offset & 7) != 0
+    return Result[mt.MdfBlockHeader, String].err("unaligned block offset #{offset}")
+  end
+  if offset > fv.size or fv.size - offset < 24
+    return Result[mt.MdfBlockHeader, String].err("block header at #{offset} extends past EOF")
+  end
+  hdr_res = fv.read_range(offset, 24)
+  hdr = Array[U8].new()
+  match hdr_res
+  when .err(e)
+    return Result[mt.MdfBlockHeader, String].err(e)
+  when .ok(arr)
+    hdr = arr
+  end
+  sl = hdr.as_slice
+  sig = sl.slice(0, 4).to_string
+  blk_len = bin.get_u64_le(sl, 8)
+  link_cnt = bin.get_u64_le(sl, 16)
+  if blk_len < 24
+    return Result[mt.MdfBlockHeader, String].err("block #{sig} at #{offset} has invalid length #{blk_len}")
+  end
+  if !allow_unfin and (blk_len > fv.size - offset)
+    return Result[mt.MdfBlockHeader, String].err("block #{sig} at #{offset} length #{blk_len} past EOF (#{fv.size})")
+  end
+  if link_cnt > 1048576
+    return Result[mt.MdfBlockHeader, String].err("block #{sig} at #{offset} has absurd link_count #{link_cnt}")
+  end
+  hdr_and_links = 24 + link_cnt * 8
+  if hdr_and_links > blk_len
+    return Result[mt.MdfBlockHeader, String].err("block #{sig} at #{offset} link array exceeds block length")
+  end
+  data_off = offset + hdr_and_links
+  data_len = blk_len - hdr_and_links
+  if allow_unfin and offset + blk_len > fv.size
+    if data_off <= fv.size
+      data_len = fv.size - data_off
+    else
+      data_len = 0
+    end
+  end
+  Result[mt.MdfBlockHeader, String].ok(mt.MdfBlockHeader.new(offset, sig, blk_len, link_cnt, data_off, data_len))
+end
+
+def read_block_links(fv: plat.FileView, bh: mt.MdfBlockHeader) -> Result[Array[U64], String]
+  out = Array[U64].new()
+  if bh.link_count == 0
+    return Result[Array[U64], String].ok(out)
+  end
+  bytes_len = bh.link_count * 8
+  res = fv.read_range(bh.offset + 24, bytes_len)
+  raw = Array[U8].new()
+  match res
+  when .err(e)
+    return Result[Array[U64], String].err(e)
+  when .ok(arr)
+    raw = arr
+  end
+  sl = raw.as_slice
+  i: Usize = 0
+  while i < bh.link_count.to_usize
+    out.push(bin.get_u64_le(sl, i * 8))
+    i += 1
+  end
+  Result[Array[U64], String].ok(out)
+end
+
+def link_at(links: Array[U64], idx: Usize) -> U64
+  if idx < links.len
+    return links[idx]
+  end
+  0
+end
+
+# Transparently unwraps MDF 4.30 Guard Blocks (##GD).
+# Returns target offset (0 if link is null or guarded version > mdf_max_supported_version).
+def unwrap_guard(
+    fv: plat.FileView,
+    offset: U64,
+    guards: Array[mt.MdfGuard],
+    warnings: Array[String],
+    stats: mt.MdfCompressionStats,
+    allow_unfin: Bool = false
+  ) -> U64
+  cur = offset
+  depth: I32 = 0
+  while cur != 0 and depth < 8
+    hres = read_block_header(fv, cur, allow_unfin)
+    match hres
+    when .err(_)
+      return cur
+    when .ok(bh)
+      if bh.id != mt.sig_gd
+        return cur
+      end
+      stats.gd_blocks += 1
+      lres = read_block_links(fv, bh)
+      dres = fv.read_range(bh.data_offset, bh.data_len)
+      target: U64 = 0
+      min_ver: U16 = 430
+      match lres
+      when .ok(ls)
+        target = link_at(ls, 0)
+      when .err(_)
+        return 0
+      end
+      match dres
+      when .ok(ds)
+        if ds.len >= 2
+          min_ver = bin.get_u16_le(ds.as_slice, 0)
+        end
+      when .err(_)
+      end
+      if min_ver > mt.mdf_max_supported_version
+        stats.gd_skipped += 1
+        guards.push(mt.MdfGuard.new(cur, target, min_ver, true))
+        warnings.push("skipped GDBLOCK at #{cur} requiring MDF version #{min_ver}")
+        return 0
+      end
+      guards.push(mt.MdfGuard.new(cur, target, min_ver, false))
+      cur = target
+      depth += 1
+    end
+  end
+  cur
+end
+
+struct TextResult
+  text: String
+  raw_xml: String
+  unit: String
+end
+
+def extract_xml_text_field(raw_xml: String, tag: String) -> String
+  if raw_xml.len == 0
+    return ""
+  end
+  dres = xml.parse(raw_xml)
+  match dres
+  when .err(_)
+    return ""
+  when .ok(doc)
+    rn = doc.root
+    qres = xml.select_first(rn, tag)
+    match qres
+    when .ok(node_opt)
+      if node_opt != nil
+        nd = node_opt
+        return nd.text_content()
+      end
+    when .err(_)
+    end
+  end
+  ""
+end
+
+def read_tx_or_md(fv: plat.FileView, offset: U64, allow_unfin: Bool = false) -> TextResult
+  if offset == 0
+    return TextResult.new("", "", "")
+  end
+  hres = read_block_header(fv, offset, allow_unfin)
+  match hres
+  when .err(_)
+    return TextResult.new("", "", "")
+  when .ok(bh)
+    if bh.id != mt.sig_tx and bh.id != mt.sig_md
+      return TextResult.new("", "", "")
+    end
+    dres = fv.read_range(bh.data_offset, bh.data_len)
+    match dres
+    when .err(_)
+      return TextResult.new("", "", "")
+    when .ok(raw)
+      s = bin.read_c_str_trim(raw.as_slice)
+      if bh.id == mt.sig_tx
+        return TextResult.new(s, "", "")
+      end
+      tx = extract_xml_text_field(s, "TX")
+      unit = extract_xml_text_field(s, "unit")
+      if tx.len == 0
+        tx = s
+      end
+      return TextResult.new(tx, s, unit)
+    end
+  end
+  TextResult.new("", "", "")
+end

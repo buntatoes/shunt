@@ -1,0 +1,326 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Bounds-checked little/big-endian primitive encoding, IEEE-754 half/single/double
+# helpers, and Intel/Motorola unaligned bitfield extraction and packing.
+
+import "std/binary" as bin
+import "std/math" as math
+
+@[nogc]
+def get_u16_le(buf: Slice[U8], off: Usize) -> U16
+  bin.get_u16_le(buf, off)
+end
+
+@[nogc]
+def get_u16_be(buf: Slice[U8], off: Usize) -> U16
+  bin.get_u16_be(buf, off)
+end
+
+@[nogc]
+def get_u32_le(buf: Slice[U8], off: Usize) -> U32
+  bin.get_u32_le(buf, off)
+end
+
+@[nogc]
+def get_u32_be(buf: Slice[U8], off: Usize) -> U32
+  bin.get_u32_be(buf, off)
+end
+
+@[nogc]
+def get_u64_le(buf: Slice[U8], off: Usize) -> U64
+  bin.get_u64_le(buf, off)
+end
+
+@[nogc]
+def get_u64_be(buf: Slice[U8], off: Usize) -> U64
+  bin.get_u64_be(buf, off)
+end
+
+@[nogc]
+def get_f32_le(buf: Slice[U8], off: Usize) -> F32
+  bitcast[F32](bin.get_u32_le(buf, off))
+end
+
+@[nogc]
+def get_f32_be(buf: Slice[U8], off: Usize) -> F32
+  bitcast[F32](bin.get_u32_be(buf, off))
+end
+
+@[nogc]
+def get_f64_le(buf: Slice[U8], off: Usize) -> F64
+  bitcast[F64](bin.get_u64_le(buf, off))
+end
+
+@[nogc]
+def get_f64_be(buf: Slice[U8], off: Usize) -> F64
+  bitcast[F64](bin.get_u64_be(buf, off))
+end
+
+@[nogc]
+def f16_to_f64(bits: U16) -> F64
+  sign = ((bits >> 15) & 1).to_u64
+  exp = ((bits >> 10) & 0x1F).to_i32
+  mant = (bits & 0x3FF).to_u64
+  if exp == 0
+    if mant == 0
+      return bitcast[F64](sign << 63)
+    end
+    # Subnormal IEEE-754 binary16
+    val = mant.to_f64 / 16777216.0
+    if sign != 0
+      return 0.0 - val
+    end
+    return val
+  elsif exp == 31
+    if mant == 0
+      if sign != 0
+        return 0.0 - math.f64_pos_inf()
+      end
+      return math.f64_pos_inf()
+    end
+    return math.f64_nan()
+  end
+  out_exp = (exp - 15 + 1023).to_u64
+  out_bits = (sign << 63) | (out_exp << 52) | (mant << 42)
+  bitcast[F64](out_bits)
+end
+
+def push_u16_le(out: Array[U8], val: U16) -> Void
+  out.push((val & 0xFF).to_u8)
+  out.push(((val >> 8) & 0xFF).to_u8)
+end
+
+def push_u32_le(out: Array[U8], val: U32) -> Void
+  out.push((val & 0xFF).to_u8)
+  out.push(((val >> 8) & 0xFF).to_u8)
+  out.push(((val >> 16) & 0xFF).to_u8)
+  out.push(((val >> 24) & 0xFF).to_u8)
+end
+
+def push_u32_be(out: Array[U8], val: U32) -> Void
+  out.push(((val >> 24) & 0xFF).to_u8)
+  out.push(((val >> 16) & 0xFF).to_u8)
+  out.push(((val >> 8) & 0xFF).to_u8)
+  out.push((val & 0xFF).to_u8)
+end
+
+def push_u64_le(out: Array[U8], val: U64) -> Void
+  push_u32_le(out, (val & 0xFFFFFFFF).to_u32)
+  push_u32_le(out, ((val >> 32) & 0xFFFFFFFF).to_u32)
+end
+
+def push_f32_le(out: Array[U8], val: F32) -> Void
+  push_u32_le(out, bitcast[U32](val))
+end
+
+def push_f64_le(out: Array[U8], val: F64) -> Void
+  push_u64_le(out, bitcast[U64](val))
+end
+
+def push_zeros(out: Array[U8], count: Usize) -> Void
+  i: Usize = 0
+  while i < count
+    out.push(0)
+    i += 1
+  end
+end
+
+def push_str_bytes(out: Array[U8], s: String) -> Void
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+end
+
+def push_fixed_ascii(out: Array[U8], s: String, width: Usize) -> Void
+  i: Usize = 0
+  while i < width
+    if i < s.len
+      out.push(s[i])
+    else
+      out.push(0)
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def align8(n: Usize) -> Usize
+  (n + 7) & (~(7.to_usize))
+end
+
+def pad_to_8(out: Array[U8]) -> Void
+  rem = out.len & 7
+  if rem != 0
+    push_zeros(out, 8 - rem)
+  end
+end
+
+@[nogc]
+def sign_extend_u64(raw: U64, bit_len: U32) -> I64
+  if bit_len == 0
+    return 0
+  end
+  if bit_len >= 64
+    return bitcast[I64](raw)
+  end
+  shift = (64 - bit_len).to_u64
+  bitcast[I64](raw << shift) >> shift.to_i64
+end
+
+# Intel (little-endian) bitfield extract: start_bit is LSB position in byte stream.
+@[nogc]
+def extract_bits_intel(data: Slice[U8], start_bit: U32, bit_len: U32) -> U64
+  if bit_len == 0 or bit_len > 64
+    return 0
+  end
+  out: U64 = 0
+  rem = bit_len
+  cur_bit = start_bit
+  out_shift: U32 = 0
+  while rem > 0
+    byte_idx = (cur_bit / 8).to_usize
+    if byte_idx >= data.len
+      break
+    end
+    bit_in_byte = cur_bit & 7
+    avail = 8 - bit_in_byte
+    take = rem
+    if take > avail
+      take = avail
+    end
+    mask = ((1.to_u32 << take) - 1).to_u32
+    chunk = ((data[byte_idx].to_u32 >> bit_in_byte) & mask).to_u64
+    out = out | (chunk << out_shift.to_u64)
+    cur_bit += take
+    out_shift += take
+    rem -= take
+  end
+  out
+end
+
+# Intel (little-endian) bitfield pack: start_bit is LSB position in byte stream.
+@[nogc]
+def pack_bits_intel(data: Slice[U8], start_bit: U32, bit_len: U32, val: U64) -> Void
+  if bit_len == 0 or bit_len > 64
+    return
+  end
+  rem = bit_len
+  cur_bit = start_bit
+  in_shift: U32 = 0
+  while rem > 0
+    byte_idx = (cur_bit / 8).to_usize
+    if byte_idx >= data.len
+      break
+    end
+    bit_in_byte = cur_bit & 7
+    avail = 8 - bit_in_byte
+    take = rem
+    if take > avail
+      take = avail
+    end
+    mask = ((1.to_u32 << take) - 1).to_u8
+    bits = ((val >> in_shift.to_u64) & mask.to_u64).to_u8
+    cleared = data[byte_idx] & (~(mask << bit_in_byte.to_u8))
+    data[byte_idx] = cleared | (bits << bit_in_byte.to_u8)
+    cur_bit += take
+    in_shift += take
+    rem -= take
+  end
+end
+
+# Motorola (big-endian, Vector DBC sawtooth numbering) bitfield extract:
+# start_bit is the MSB position where bits are numbered 7..0 within byte 0,
+# 15..8 within byte 1, ..., stepping downward within each byte and jumping
+# from bit 0 of byte b to bit 7 of byte b+1.
+@[nogc]
+def extract_bits_motorola(data: Slice[U8], start_bit: U32, bit_len: U32) -> U64
+  if bit_len == 0 or bit_len > 64
+    return 0
+  end
+  out: U64 = 0
+  byte_idx = (start_bit / 8).to_usize
+  bit_in_byte = start_bit & 7
+  i: U32 = 0
+  while i < bit_len
+    if byte_idx >= data.len
+      out = out << (bit_len - i).to_u64
+      break
+    end
+    bit = ((data[byte_idx].to_u32 >> bit_in_byte) & 1).to_u64
+    out = (out << 1) | bit
+    if bit_in_byte == 0
+      byte_idx += 1
+      bit_in_byte = 7
+    else
+      bit_in_byte -= 1
+    end
+    i += 1
+  end
+  out
+end
+
+# Motorola (big-endian, Vector DBC sawtooth numbering) bitfield pack.
+@[nogc]
+def pack_bits_motorola(data: Slice[U8], start_bit: U32, bit_len: U32, val: U64) -> Void
+  if bit_len == 0 or bit_len > 64
+    return
+  end
+  byte_idx = (start_bit / 8).to_usize
+  bit_in_byte = start_bit & 7
+  i: U32 = 0
+  while i < bit_len
+    if byte_idx >= data.len
+      break
+    end
+    bit_pos = (bit_len - 1 - i).to_u64
+    bit = ((val >> bit_pos) & 1).to_u8
+    mask = (1.to_u8 << bit_in_byte.to_u8)
+    data[byte_idx] = (data[byte_idx] & (~mask)) | (bit << bit_in_byte.to_u8)
+    if bit_in_byte == 0
+      byte_idx += 1
+      bit_in_byte = 7
+    else
+      bit_in_byte -= 1
+    end
+    i += 1
+  end
+end
+
+# MDF4 big-endian bit extract where cn_bit_offset is measured from MSB of first byte
+# (standard big-endian contiguous MSB-first offset used by MDF4 integer/uint types).
+@[nogc]
+def extract_bits_be_mdf(data: Slice[U8], start_byte: Usize, bit_offset: U32, bit_len: U32) -> U64
+  if bit_len == 0 or bit_len > 64 or start_byte >= data.len
+    return 0
+  end
+  abs_msb = start_byte * 8 + bit_offset.to_usize
+  out: U64 = 0
+  i: U32 = 0
+  while i < bit_len
+    pos = abs_msb + i.to_usize
+    bi = pos / 8
+    if bi >= data.len
+      out = out << (bit_len - i).to_u64
+      break
+    end
+    shift = (7 - (pos & 7)).to_u32
+    bit = ((data[bi].to_u32 >> shift) & 1).to_u64
+    out = (out << 1) | bit
+    i += 1
+  end
+  out
+end
+
+def read_c_str_trim(buf: Slice[U8]) -> String
+  end_i: Usize = 0
+  while end_i < buf.len and buf[end_i] != 0
+    end_i += 1
+  end
+  while end_i > 0 and (buf[end_i - 1] == 32 or buf[end_i - 1] == 9 or buf[end_i - 1] == 13 or buf[end_i - 1] == 10)
+    end_i -= 1
+  end
+  buf.slice(0, end_i).to_string
+end

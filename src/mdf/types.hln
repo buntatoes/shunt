@@ -1,0 +1,568 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# ASAM MDF 4.00 - 4.30 constants, enums, and in-memory metadata block definitions.
+
+# Block signatures (4-byte ASCII prefixes)
+const sig_hd: String = "##HD"
+const sig_md: String = "##MD"
+const sig_tx: String = "##TX"
+const sig_fh: String = "##FH"
+const sig_ch: String = "##CH"
+const sig_at: String = "##AT"
+const sig_ev: String = "##EV"
+const sig_dg: String = "##DG"
+const sig_cg: String = "##CG"
+const sig_si: String = "##SI"
+const sig_cn: String = "##CN"
+const sig_cc: String = "##CC"
+const sig_ca: String = "##CA"
+const sig_dt: String = "##DT"
+const sig_dv: String = "##DV"
+const sig_di: String = "##DI"
+const sig_rv: String = "##RV"
+const sig_ri: String = "##RI"
+const sig_sr: String = "##SR"
+const sig_rd: String = "##RD"
+const sig_sd: String = "##SD"
+const sig_sb: String = "##SB"
+const sig_dl: String = "##DL"
+const sig_hl: String = "##HL"
+const sig_dz: String = "##DZ"
+const sig_ld: String = "##LD"
+const sig_gd: String = "##GD"
+const sig_ds: String = "##DS"
+
+# Channel data types (cn_data_type)
+const mdf_dt_uint_le: U8 = 0
+const mdf_dt_uint_be: U8 = 1
+const mdf_dt_int_le: U8 = 2
+const mdf_dt_int_be: U8 = 3
+const mdf_dt_real_le: U8 = 4
+const mdf_dt_real_be: U8 = 5
+const mdf_dt_str_latin1: U8 = 6
+const mdf_dt_str_utf8: U8 = 7
+const mdf_dt_str_utf16_le: U8 = 8
+const mdf_dt_str_utf16_be: U8 = 9
+const mdf_dt_byte_array: U8 = 10
+const mdf_dt_mime_sample: U8 = 11
+const mdf_dt_mime_stream: U8 = 12
+const mdf_dt_canopen_date: U8 = 13
+const mdf_dt_canopen_time: U8 = 14
+const mdf_dt_complex_le: U8 = 15
+const mdf_dt_complex_be: U8 = 16
+const mdf_dt_f16_le: U8 = 17
+
+# Channel types (cn_type)
+const mdf_cn_fixed: U8 = 0
+const mdf_cn_vlsd: U8 = 1
+const mdf_cn_master: U8 = 2
+const mdf_cn_virtual_master: U8 = 3
+const mdf_cn_sync: U8 = 4
+const mdf_cn_mlsd: U8 = 5
+const mdf_cn_virtual_data: U8 = 6
+
+# Channel flags (cn_flags)
+const mdf_cn_f_all_invalid: U32 = 1
+const mdf_cn_f_invalid_valid: U32 = 2
+const mdf_cn_f_precision: U32 = 4
+const mdf_cn_f_range: U32 = 8
+const mdf_cn_f_limit: U32 = 16
+const mdf_cn_f_ext_limit: U32 = 32
+const mdf_cn_f_discrete: U32 = 64
+const mdf_cn_f_calibration: U32 = 128
+const mdf_cn_f_calculated: U32 = 256
+const mdf_cn_f_virtual: U32 = 512
+const mdf_cn_f_bus_event: U32 = 1024
+const mdf_cn_f_monotonic: U32 = 2048
+
+# Sync types (cn_sync_type)
+const mdf_sync_none: U8 = 0
+const mdf_sync_time: U8 = 1
+const mdf_sync_angle: U8 = 2
+const mdf_sync_distance: U8 = 3
+const mdf_sync_index: U8 = 4
+
+# Conversion types (cc_type)
+const mdf_cc_identity: U8 = 0
+const mdf_cc_linear: U8 = 1
+const mdf_cc_rational: U8 = 2
+const mdf_cc_algebraic: U8 = 3
+const mdf_cc_tab_interp: U8 = 4
+const mdf_cc_tab_no_interp: U8 = 5
+const mdf_cc_range_to_val: U8 = 6
+const mdf_cc_val_to_text: U8 = 7
+const mdf_cc_range_to_text: U8 = 8
+const mdf_cc_text_to_val: U8 = 9
+const mdf_cc_text_to_text: U8 = 10
+const mdf_cc_bitfield_text: U8 = 11
+
+# Channel group flags (cg_flags)
+const mdf_cg_f_vlsd: U16 = 1
+const mdf_cg_f_bus_event: U16 = 2
+const mdf_cg_f_plain_bus_event: U16 = 4
+const mdf_cg_f_remote_master: U16 = 8
+const mdf_cg_f_event_signal_group: U16 = 16
+const mdf_cg_f_column_oriented: U16 = 32
+
+# Source Info types & bus types (si_type, si_bus_type)
+const mdf_si_other: U8 = 0
+const mdf_si_ecu: U8 = 1
+const mdf_si_bus: U8 = 2
+const mdf_si_io: U8 = 3
+const mdf_si_tool: U8 = 4
+const mdf_si_user: U8 = 5
+
+const mdf_bus_none: U8 = 0
+const mdf_bus_other: U8 = 1
+const mdf_bus_can: U8 = 2
+const mdf_bus_lin: U8 = 3
+const mdf_bus_most: U8 = 4
+const mdf_bus_flexray: U8 = 5
+const mdf_bus_kline: U8 = 6
+const mdf_bus_ethernet: U8 = 7
+const mdf_bus_usb: U8 = 8
+
+# Attachment flags (at_flags)
+const mdf_at_f_embedded: U16 = 1
+const mdf_at_f_compressed: U16 = 2
+const mdf_at_f_md5_valid: U16 = 4
+
+# DZBLOCK zip_type wire IDs.
+# 0/1 match ASAM MDF 4.10+. Zstd/LZ4 IDs follow the 2..5 layout and are centralized here
+# so they can be updated in one place if validated against a newer MDF 4.30 spec table.
+const mdf_dz_deflate: U8 = 0
+const mdf_dz_transpose_deflate: U8 = 1
+const mdf_dz_zstd: U8 = 2
+const mdf_dz_transpose_zstd: U8 = 3
+const mdf_dz_lz4: U8 = 4
+const mdf_dz_transpose_lz4: U8 = 5
+const mdf_dz_custom: U8 = 254
+
+const mdf_max_supported_version: U16 = 430
+
+struct MdfBlockHeader
+  offset: U64
+  id: String
+  length: U64
+  link_count: U64
+  data_offset: U64
+  data_len: U64
+end
+
+class MdfIdBlock
+  id_file: String
+  version_str: String
+  program_id: String
+  version: U16
+  unfin_flags: U16
+  custom_unfin_flags: U16
+
+  def initialize()
+    @id_file = ""
+    @version_str = ""
+    @program_id = ""
+    @version = 0
+    @unfin_flags = 0
+    @custom_unfin_flags = 0
+  end
+
+  def is_unfinalized() -> Bool
+    @unfin_flags != 0 or @custom_unfin_flags != 0
+  end
+end
+
+class MdfGuard
+  offset: U64
+  target_offset: U64
+  min_version: U16
+  skipped: Bool
+
+  def initialize(offset: U64, target_offset: U64, min_version: U16, skipped: Bool)
+    @offset = offset
+    @target_offset = target_offset
+    @min_version = min_version
+    @skipped = skipped
+  end
+end
+
+class MdfConversion
+  offset: U64
+  name: String
+  unit: String
+  comment: String
+  cc_type: U8
+  precision: U8
+  flags: U16
+  ref_count: U16
+  val_count: U16
+  phy_range_min: F64
+  phy_range_max: F64
+  formula: String
+  vals: Array[F64]
+  ref_offsets: Array[U64]
+  ref_texts: Array[String]
+  has_default_conv: Bool
+  default_conv: MdfConversion?
+  ref_convs: Array[MdfConversion?]
+
+  def initialize()
+    @offset = 0
+    @name = ""
+    @unit = ""
+    @comment = ""
+    @cc_type = mdf_cc_identity
+    @precision = 0
+    @flags = 0
+    @ref_count = 0
+    @val_count = 0
+    @phy_range_min = 0.0
+    @phy_range_max = 0.0
+    @formula = ""
+    @vals = Array[F64].new()
+    @ref_offsets = Array[U64].new()
+    @ref_texts = Array[String].new()
+    @has_default_conv = false
+    @default_conv = nil
+    @ref_convs = Array[MdfConversion?].new()
+  end
+end
+
+class MdfSourceInfo
+  offset: U64
+  name: String
+  path: String
+  comment: String
+  si_type: U8
+  bus_type: U8
+  flags: U8
+
+  def initialize()
+    @offset = 0
+    @name = ""
+    @path = ""
+    @comment = ""
+    @si_type = mdf_si_other
+    @bus_type = mdf_bus_none
+    @flags = 0
+  end
+end
+
+class MdfChannel
+  offset: U64
+  dg_index: Usize
+  cg_index: Usize
+  cn_index: Usize
+  name: String
+  unit: String
+  comment: String
+  raw_xml: String
+  cn_type: U8
+  sync_type: U8
+  data_type: U8
+  bit_offset: U8
+  byte_offset: U32
+  bit_count: U32
+  flags: U32
+  inval_bit_pos: U32
+  precision: U8
+  data_offset: U64
+  composition_offset: U64
+  conversion: MdfConversion?
+  source: MdfSourceInfo?
+  is_composite_member: Bool
+  parent_name: String
+
+  def initialize()
+    @offset = 0
+    @dg_index = 0
+    @cg_index = 0
+    @cn_index = 0
+    @name = ""
+    @unit = ""
+    @comment = ""
+    @raw_xml = ""
+    @cn_type = mdf_cn_fixed
+    @sync_type = mdf_sync_none
+    @data_type = mdf_dt_real_le
+    @bit_offset = 0
+    @byte_offset = 0
+    @bit_count = 0
+    @flags = 0
+    @inval_bit_pos = 0
+    @precision = 0
+    @data_offset = 0
+    @composition_offset = 0
+    @conversion = nil
+    @source = nil
+    @is_composite_member = false
+    @parent_name = ""
+  end
+
+  def is_master() -> Bool
+    @cn_type == mdf_cn_master or @cn_type == mdf_cn_virtual_master
+  end
+
+  def is_invalid_enabled() -> Bool
+    (@flags & mdf_cn_f_invalid_valid) != 0
+  end
+end
+
+class MdfSampleReduction
+  offset: U64
+  interval: F64
+  sync_type: U8
+  flags: U8
+  cycle_count: U64
+  data_offset: U64
+
+  def initialize()
+    @offset = 0
+    @interval = 0.0
+    @sync_type = 0
+    @flags = 0
+    @cycle_count = 0
+    @data_offset = 0
+  end
+end
+
+class MdfChannelGroup
+  offset: U64
+  dg_index: Usize
+  cg_index: Usize
+  record_id: U64
+  cycle_count: U64
+  flags: U16
+  path_separator: U16
+  data_bytes: U32
+  inval_bytes: U32
+  acq_name: String
+  comment: String
+  source: MdfSourceInfo?
+  channels: Array[MdfChannel]
+  sr_blocks: Array[MdfSampleReduction]
+  master_idx: I32
+  col_data_offsets: Array[U64]
+
+  def initialize()
+    @offset = 0
+    @dg_index = 0
+    @cg_index = 0
+    @record_id = 0
+    @cycle_count = 0
+    @flags = 0
+    @path_separator = 0
+    @data_bytes = 0
+    @inval_bytes = 0
+    @acq_name = ""
+    @comment = ""
+    @source = nil
+    @channels = Array[MdfChannel].new()
+    @sr_blocks = Array[MdfSampleReduction].new()
+    @master_idx = -1
+    @col_data_offsets = Array[U64].new()
+  end
+
+  def record_size() -> Usize
+    (@data_bytes + @inval_bytes).to_usize
+  end
+
+  def is_column_oriented() -> Bool
+    (@flags & mdf_cg_f_column_oriented) != 0
+  end
+
+  def is_bus_event() -> Bool
+    (@flags & mdf_cg_f_bus_event) != 0 or (@flags & mdf_cg_f_plain_bus_event) != 0
+  end
+
+  def is_vlsd() -> Bool
+    (@flags & mdf_cg_f_vlsd) != 0
+  end
+end
+
+class MdfDataGroup
+  offset: U64
+  data_offset: U64
+  rec_id_size: U8
+  comment: String
+  groups: Array[MdfChannelGroup]
+
+  def initialize()
+    @offset = 0
+    @data_offset = 0
+    @rec_id_size = 0
+    @comment = ""
+    @groups = Array[MdfChannelGroup].new()
+  end
+end
+
+class MdfFileHistory
+  offset: U64
+  time_ns: U64
+  tz_offset_min: I16
+  dst_offset_min: I16
+  time_flags: U8
+  comment: String
+  raw_xml: String
+
+  def initialize()
+    @offset = 0
+    @time_ns = 0
+    @tz_offset_min = 0
+    @dst_offset_min = 0
+    @time_flags = 0
+    @comment = ""
+    @raw_xml = ""
+  end
+end
+
+class MdfEvent
+  offset: U64
+  ev_type: U8
+  sync_type: U8
+  range_type: U8
+  cause: U8
+  flags: U8
+  sync_base_value: I64
+  sync_factor: F64
+  name: String
+  comment: String
+  raw_xml: String
+
+  def initialize()
+    @offset = 0
+    @ev_type = 0
+    @sync_type = 0
+    @range_type = 0
+    @cause = 0
+    @flags = 0
+    @sync_base_value = 0
+    @sync_factor = 1.0
+    @name = ""
+    @comment = ""
+    @raw_xml = ""
+  end
+
+  def time_s() -> F64
+    @sync_base_value.to_f64 * @sync_factor
+  end
+end
+
+class MdfAttachment
+  offset: U64
+  data_offset: U64
+  flags: U16
+  creator_index: U16
+  filename: String
+  mime_type: String
+  comment: String
+  original_size: U64
+  embedded_size: U64
+  md5: StaticArray[U8, 16]
+
+  def initialize()
+    @offset = 0
+    @data_offset = 0
+    @flags = 0
+    @creator_index = 0
+    @filename = ""
+    @mime_type = ""
+    @comment = ""
+    @original_size = 0
+    @embedded_size = 0
+    @md5 = StaticArray[U8, 16].zero()
+  end
+
+  def is_embedded() -> Bool
+    (@flags & mdf_at_f_embedded) != 0
+  end
+
+  def is_compressed() -> Bool
+    (@flags & mdf_at_f_compressed) != 0
+  end
+end
+
+class MdfHierarchyNode
+  offset: U64
+  name: String
+  comment: String
+  ch_type: U8
+  element_offsets: Array[U64]
+  children: Array[MdfHierarchyNode]
+
+  def initialize()
+    @offset = 0
+    @name = ""
+    @comment = ""
+    @ch_type = 0
+    @element_offsets = Array[U64].new()
+    @children = Array[MdfHierarchyNode].new()
+  end
+end
+
+class MdfCompressionStats
+  dt_blocks: U64
+  dz_deflate: U64
+  dz_transpose_deflate: U64
+  dz_zstd: U64
+  dz_transpose_zstd: U64
+  dz_lz4: U64
+  dz_transpose_lz4: U64
+  dz_custom: U64
+  gd_blocks: U64
+  gd_skipped: U64
+  col_oriented_groups: U64
+
+  def initialize()
+    @dt_blocks = 0
+    @dz_deflate = 0
+    @dz_transpose_deflate = 0
+    @dz_zstd = 0
+    @dz_transpose_zstd = 0
+    @dz_lz4 = 0
+    @dz_transpose_lz4 = 0
+    @dz_custom = 0
+    @gd_blocks = 0
+    @gd_skipped = 0
+    @col_oriented_groups = 0
+  end
+end
+
+class MdfHeaderInfo
+  start_time_ns: U64
+  tz_offset_min: I16
+  dst_offset_min: I16
+  time_flags: U8
+  time_class: U8
+  comment: String
+  raw_xml: String
+
+  def initialize()
+    @start_time_ns = 0
+    @tz_offset_min = 0
+    @dst_offset_min = 0
+    @time_flags = 0
+    @time_class = 0
+    @comment = ""
+    @raw_xml = ""
+  end
+end
+
+def dz_zip_type_name(zip_type: U8) -> String
+  if zip_type == mdf_dz_deflate
+    return "deflate"
+  elsif zip_type == mdf_dz_transpose_deflate
+    return "transpose+deflate"
+  elsif zip_type == mdf_dz_zstd
+    return "zstd"
+  elsif zip_type == mdf_dz_transpose_zstd
+    return "transpose+zstd"
+  elsif zip_type == mdf_dz_lz4
+    return "lz4"
+  elsif zip_type == mdf_dz_transpose_lz4
+    return "transpose+lz4"
+  elsif zip_type == mdf_dz_custom
+    return "custom"
+  end
+  "unknown(#{zip_type})"
+end

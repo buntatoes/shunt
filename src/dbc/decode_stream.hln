@@ -1,0 +1,126 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Multi-DBC bus decoder converting CanFrame streams into physical SignalSeries.
+
+import "core/signal" as sig
+import "dbc/ast" as ast
+import "dbc/codec" as codec
+import "can/types" as cant
+
+def find_dbc_for_bus(dbs: Array[ast.DbcDatabase], bus: U16) -> ast.DbcDatabase?
+  i: Usize = 0
+  while i < dbs.len
+    if dbs[i].bus_channel == bus
+      return dbs[i]
+    end
+    i += 1
+  end
+  if dbs.len == 1
+    return dbs[0]
+  end
+  nil
+end
+
+def find_or_create_series(
+    out: Array[sig.SignalSeries],
+    key: String,
+    unit: String,
+    group_name: String,
+    comment: String
+  ) -> sig.SignalSeries
+  i: Usize = 0
+  while i < out.len
+    if out[i].name == key
+      return out[i]
+    end
+    i += 1
+  end
+  s = sig.SignalSeries.new(key, unit, comment, sig.SignalOrigin.dbc)
+  s.group_name = group_name
+  s.color_idx = out.len.to_u32
+  out.push(s)
+  s
+end
+
+def decode_frames_to_series(frames: Slice[cant.CanFrame], dbs: Array[ast.DbcDatabase]) -> Array[sig.SignalSeries]
+  out = Array[sig.SignalSeries].new()
+  if frames.len == 0 or dbs.len == 0
+    return out
+  end
+  t0_ns = frames[0].timestamp_ns
+  fi: Usize = 0
+  while fi < frames.len
+    fr = frames[fi]
+    db_opt = find_dbc_for_bus(dbs, fr.bus)
+    if db_opt != nil
+      db = db_opt
+      mopt = db.find_message(fr.can_id, cant.can_frame_is_ext(fr))
+      if mopt != nil
+        msg = mopt
+        t_s = (fr.timestamp_ns - t0_ns).to_f64 / 1000000000.0
+        vals = codec.decode_frame(db, fr)
+        vi: Usize = 0
+        while vi < vals.len
+          dv = vals[vi]
+          s = find_or_create_series(out, dv.name, dv.unit, msg.name, "")
+          s.push(t_s, dv.phys_f64, false)
+          vi += 1
+        end
+      end
+    end
+    fi += 1
+  end
+  si: Usize = 0
+  while si < out.len
+    out[si].ensure_bounds()
+    si += 1
+  end
+  out
+end
+
+def format_frame_summary(dbs: Array[ast.DbcDatabase], fr: cant.CanFrame) -> String
+  db_opt = find_dbc_for_bus(dbs, fr.bus)
+  if db_opt == nil
+    return ""
+  end
+  vals = codec.decode_frame(db_opt, fr)
+  if vals.len == 0
+    return ""
+  end
+  out = ""
+  limit = vals.len
+  if limit > 4
+    limit = 4
+  end
+  i: Usize = 0
+  while i < limit
+    dv = vals[i]
+    piece = ""
+    if dv.label.len > 0
+      piece = "#{dv.name}=#{dv.label}"
+    else
+      scaled = (dv.phys_f64 * 100.0).to_i64
+      whole = scaled / 100
+      frac = scaled % 100
+      if frac < 0
+        frac = 0 - frac
+      end
+      fstr = "#{frac}"
+      if frac < 10
+        fstr = "0#{frac}"
+      end
+      piece = "#{dv.name}=#{whole}.#{fstr}#{dv.unit}"
+    end
+    if i == 0
+      out = piece
+    else
+      out = "#{out}, #{piece}"
+    end
+    i += 1
+  end
+  if vals.len > 4
+    out = "#{out} ..."
+  end
+  out
+end

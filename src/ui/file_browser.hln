@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Pure-H cross-platform file browser modal for opening .mf4 / .dbc files
+# without external zenity/kdialog dependencies.
+
+import "std/fs" as fs
+import "std/str" as str
+import "hlgui/src/ui" as ui
+import "os/platform" as plat
+import "ui/state" as st_mod
+
+def parent_dir(dir: String) -> String
+  if dir.len <= 1
+    return "."
+  end
+  i = dir.len - 1
+  while i > 0 and (dir[i] == 47 or dir[i] == 92)
+    i -= 1
+  end
+  while i > 0
+    if dir[i] == 47 or dir[i] == 92
+      if i == 0
+        return "/"
+      end
+      return dir.slice(0, i).to_string
+    end
+    i -= 1
+  end
+  "."
+end
+
+def draw_file_browser_modal(u: ui.Ui, app: st_mod.AppState) -> Void
+  if !app.browser_open
+    return
+  end
+  title = "Open MDF4 File"
+  if app.browser_mode == 1
+    title = "Load CAN DBC File"
+  end
+  still_open = u.modal("file_browser_modal", title, app.browser_open, fn() -> Void do
+    u.hstack(28, 6) do |row|
+      app.browser_dir = row.text_input("Directory", app.browser_dir)
+      if row.button("Up")
+        app.browser_dir = parent_dir(app.browser_dir)
+      end
+    end
+    lres = fs.list_dir(app.browser_dir)
+    match lres
+    when .err(e)
+      u.muted_label("Cannot list directory: #{e}")
+    when .ok(entries)
+      u.scroll_area("browser_list", 0, 260) do |sc|
+        i: Usize = 0
+        shown: Usize = 0
+        while i < entries.len and shown < 40
+          ent = entries[i]
+          if ent.kind == fs.DirEntryKind.dir
+            if sc.button("[DIR] #{ent.name}")
+              app.browser_dir = plat.join_path(app.browser_dir, ent.name)
+            end
+            shown += 1
+          elsif str.ends_with(ent.name, app.browser_filter) or str.ends_with(ent.name, ".mdf") or str.ends_with(ent.name, ".mf4") or str.ends_with(ent.name, ".dbc")
+            if sc.button(ent.name)
+              full = plat.join_path(app.browser_dir, ent.name)
+              if app.browser_mode == 1
+                _ = app.load_dbc(full, 0)
+              else
+                _ = app.load_mdf(full)
+              end
+              app.browser_open = false
+            end
+            shown += 1
+          end
+          i += 1
+        end
+        if shown == 0
+          sc.muted_label("No matching #{app.browser_filter} files in this directory.")
+        end
+      end
+    end
+  end)
+  if !still_open
+    app.browser_open = false
+  end
+end

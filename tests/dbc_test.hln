@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for Vector .dbc parsing, Intel/Motorola/F32/F64/mux decoding, and MDF4 bus decode.
+
+import "std/test" as t
+import "std/fs" as fs
+import "std/math" as math
+import "os/platform" as plat
+import "dbc/parser" as dp
+import "dbc/codec" as dc
+import "dbc/decode_stream" as ds
+import "mdf/reader" as mr
+import "mdf/bus_extract" as bx
+import "fixtures/generator" as gen
+
+def test_dbc_parse_and_mdf4_canfd_decode() -> Void
+  dir = plat.join_path(fs.temp_dir(), "shunt_dbc_t1")
+  gres = gen.generate_all_fixtures(dir)
+  match gres
+  when .err(e)
+    t.fail("fixture gen failed: #{e}")
+    return
+  when .ok(_)
+  end
+  defer fs.remove_all(dir)
+
+  dres = dp.load_dbc_file(plat.join_path(dir, "ev_powertrain.dbc"), 0)
+  match dres
+  when .err(e)
+    t.fail("load_dbc_file failed: #{e}")
+    return
+  when .ok(db)
+    t.assert_eq_u64(db.nodes.len.to_u64, 4, "4 ECUs")
+    t.assert_eq_u64(db.messages.len.to_u64, 4, "4 messages")
+    fd_msg = db.find_message(0x400, true)
+    t.assert(fd_msg != nil, "extended CAN-FD message 0x400 found")
+    if fd_msg != nil
+      t.assert(fd_msg.is_fd, "VFrameFormat marked FD")
+      t.assert_eq_u64(fd_msg.dlc_bytes.to_u64, 64, "64-byte DLC")
+    end
+
+    mres = mr.open_mdf(plat.join_path(dir, "canfd_bus.mf4"))
+    match mres
+    when .err(e)
+      t.fail("open canfd_bus.mf4 failed: #{e}")
+      return
+    when .ok(mdf)
+      defer mdf.close()
+      fres = bx.extract_all_can_frames(mdf)
+      match fres
+      when .err(e)
+        t.fail("extract frames failed: #{e}")
+        return
+      when .ok(frames)
+        # Check frame 0 (0x100 BMS_PackStatus, Intel)
+        v0 = dc.decode_frame(db, frames[0])
+        t.assert_eq_u64(v0.len.to_u64, 5, "0x100 has 5 signals")
+        t.assert(math.abs_f64(v0[0].phys_f64 - 360.0) < 0.2, "Pack_V ~= 360")
+        t.assert(math.abs_f64(v0[1].phys_f64 - 40.0) < 0.2, "Pack_I ~= +40")
+        t.assert_eq_str(v0[3].label, "CHARGE", "BMS_State VAL_ lookup CHARGE")
+
+        # Check frame 1 (0x200 INV_MotorData, Motorola sawtooth)
+        v1 = dc.decode_frame(db, frames[1])
+        t.assert_eq_u64(v1.len.to_u64, 2, "0x200 has 2 signals")
+        t.assert(math.abs_f64(v1[0].phys_f64 - 2500.0) < 2.0, "Motor_RPM ~= 2500")
+        t.assert(math.abs_f64(v1[1].phys_f64 - 165.0) < 1.0, "Motor_Torque ~= 165")
+
+        # Check frame 2 (0x300 BMS_CellMux, mux=0 -> Mux_Idx + Cell_01_V + Cell_02_V)
+        v2 = dc.decode_frame(db, frames[2])
+        t.assert_eq_u64(v2.len.to_u64, 3, "mux=0 decodes 3 signals")
+        t.assert(math.abs_f64(v2[1].phys_f64 - 3.780) < 0.002, "Cell_01_V = 3.780")
+
+        # Check frame 3 (0x400 Extended CAN-FD with F32 + F64 + SG_MUL_VAL_ 0-3)
+        v3 = dc.decode_frame(db, frames[3])
+        t.assert_eq_u64(v3.len.to_u64, 5, "CAN-FD decodes 5 signals including ext mux")
+        t.assert(math.abs_f64(v3[0].phys_f64 - 48250.0) < 1.0, "Pack_Energy_Wh = 48250")
+        t.assert(math.abs_f64(v3[1].phys_f64 - 3.78) < 0.01, "Cell_Mean_F32 ~= 3.78")
+        t.assert(math.abs_f64(v3[2].phys_f64 - 12500.5) < 0.01, "Isolation_kOhm = 12500.5")
+
+        # Check full stream decode to SignalSeries
+        db_list = [db]
+        series = ds.decode_frames_to_series(frames.as_slice, db_list)
+        t.assert(series.len >= 12, "decoded >= 12 distinct SignalSeries")
+      end
+    end
+  end
+end
+
+def test_dbc_error_reports_line_col() -> Void
+  bad = "BO_ 100 BadMsg: 8 ECU\n SG_ : 0|8@1+ (1,0) [0|1] \"\" ECU\n"
+  r = dp.parse_dbc_string(bad)
+  match r
+  when .ok(_)
+    t.fail("expected DBC parse error on missing signal name")
+  when .err(msg)
+    t.assert(msg.len > 10, "descriptive line:col error")
+  end
+end

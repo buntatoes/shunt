@@ -1,0 +1,170 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Charge (CC/CV), Discharge, and Rest cycle segmentation state machine.
+
+import "std/math" as math
+import "core/signal" as sig
+import "battery/pack_map" as pm
+
+@[repr(U32)]
+enum CyclePhase
+  rest = 0
+  charge_cc = 1
+  charge_cv = 2
+  discharge = 3
+end
+
+def cycle_phase_name(p: CyclePhase) -> String
+  match p
+  when .rest
+    "Rest"
+  when .charge_cc
+    "Charge (CC)"
+  when .charge_cv
+    "Charge (CV)"
+  when .discharge
+    "Discharge"
+  end
+end
+
+struct CycleSummary
+  index: U32
+  phase: CyclePhase
+  t_start_s: F64
+  t_end_s: F64
+  duration_s: F64
+  ah_delta: F64
+  wh_delta: F64
+  v_min: F64
+  v_max: F64
+  peak_abs_i: F64
+  peak_c_rate: F64
+end
+
+def classify_sample(cur_a: F64, prev_cur_a: F64, rest_thresh: F64) -> CyclePhase
+  if math.abs_f64(cur_a) <= rest_thresh
+    return CyclePhase.rest
+  elsif cur_a > rest_thresh
+    # Detect CV taper when current is positive and steadily dropping below prior CC plateau
+    if cur_a < prev_cur_a - 0.15
+      return CyclePhase.charge_cv
+    end
+    return CyclePhase.charge_cc
+  end
+  CyclePhase.discharge
+end
+
+def segment_cycles(
+    series_list: Array[sig.SignalSeries],
+    map: pm.PackChannelMap,
+    prof: pm.BatteryProfile,
+    min_duration_s: F64 = 5.0
+  ) -> Array[CycleSummary]
+  out = Array[CycleSummary].new()
+  if map.pack_i_idx < 0 or map.pack_i_idx.to_usize >= series_list.len
+    return out
+  end
+  i_ser = series_list[map.pack_i_idx.to_usize]
+  n = i_ser.len()
+  if n == 0
+    return out
+  end
+  has_v = map.pack_v_idx >= 0 and map.pack_v_idx.to_usize < series_list.len
+
+  cur_phase = CyclePhase.rest
+  seg_start_t = i_ser.times_s[0]
+  seg_last_t = seg_start_t
+  ah_acc: F64 = 0.0
+  wh_acc: F64 = 0.0
+  v_min = math.f64_pos_inf()
+  v_max = 0.0 - math.f64_pos_inf()
+  peak_i: F64 = 0.0
+  prev_i: F64 = 0.0
+  started = false
+  idx: Usize = 0
+  while idx < n
+    t = i_ser.times_s[idx]
+    inv = idx < i_ser.invalid.len and i_ser.invalid[idx]
+    cur_i = i_ser.values[idx] * prof.charge_sign
+    if inv or !math.is_finite_f64(cur_i)
+      idx += 1
+      continue_skip = true
+      _ = continue_skip
+    else
+      ph = classify_sample(cur_i, prev_i, prof.rest_current_a)
+      # Merge brief CC/CV chatter inside one charge block cleanly
+      if cur_phase == CyclePhase.charge_cv and ph == CyclePhase.charge_cc and cur_i <= prev_i + 0.5
+        ph = CyclePhase.charge_cv
+      end
+      pv = math.f64_nan()
+      if has_v
+        pv = series_list[map.pack_v_idx.to_usize].value_at(t)
+      end
+      if !started
+        cur_phase = ph
+        seg_start_t = t
+        seg_last_t = t
+        ah_acc = 0.0
+        wh_acc = 0.0
+        v_min = pv
+        v_max = pv
+        peak_i = math.abs_f64(cur_i)
+        started = true
+      elsif ph != cur_phase
+        dur = seg_last_t - seg_start_t
+        if dur >= min_duration_s
+          pc = 0.0
+          if prof.nominal_capacity_ah > 0.0
+            pc = peak_i / prof.nominal_capacity_ah
+          end
+          out.push(CycleSummary.new((out.len + 1).to_u32, cur_phase, seg_start_t, seg_last_t, dur, ah_acc, wh_acc, v_min, v_max, peak_i, pc))
+        end
+        cur_phase = ph
+        seg_start_t = t
+        seg_last_t = t
+        ah_acc = 0.0
+        wh_acc = 0.0
+        v_min = pv
+        v_max = pv
+        peak_i = math.abs_f64(cur_i)
+      else
+        dt = t - seg_last_t
+        if dt > 0.0 and dt <= prof.max_dt_gap_s
+          dt_h = dt / 3600.0
+          avg_i = 0.5 * (prev_i + cur_i)
+          ah_acc += math.abs_f64(avg_i) * dt_h
+          if math.is_finite_f64(pv)
+            wh_acc += math.abs_f64(avg_i * pv) * dt_h
+          end
+        end
+        seg_last_t = t
+        if math.is_finite_f64(pv)
+          if !math.is_finite_f64(v_min) or pv < v_min
+            v_min = pv
+          end
+          if !math.is_finite_f64(v_max) or pv > v_max
+            v_max = pv
+          end
+        end
+        ai = math.abs_f64(cur_i)
+        if ai > peak_i
+          peak_i = ai
+        end
+      end
+      prev_i = cur_i
+      idx += 1
+    end
+  end
+  if started
+    dur = seg_last_t - seg_start_t
+    if dur >= min_duration_s
+      pc = 0.0
+      if prof.nominal_capacity_ah > 0.0
+        pc = peak_i / prof.nominal_capacity_ah
+      end
+      out.push(CycleSummary.new((out.len + 1).to_u32, cur_phase, seg_start_t, seg_last_t, dur, ah_acc, wh_acc, v_min, v_max, peak_i, pc))
+    end
+  end
+  out
+end

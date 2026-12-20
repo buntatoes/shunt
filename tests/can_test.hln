@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for live virtual CAN-FD source, ring-buffer MDF4 recorder, and SocketCAN stub/API.
+
+import "std/test" as t
+import "std/fs" as fs
+import "os/platform" as plat
+import "can/types" as cant
+import "can/socketcan_linux" as scan
+import "can/virtual_replay" as vr
+import "can/recorder" as rec
+import "mdf/reader" as mr
+import "mdf/writer" as mw
+import "mdf/bus_extract" as bx
+import "dbc/parser" as dp
+import "dbc/decode_stream" as ds
+import "fixtures/generator" as gen
+
+def test_virtual_bms_recorder_roundtrip() -> Void
+  dir = plat.join_path(fs.temp_dir(), "shunt_can_t1")
+  _ = fs.mkdir_all(dir)
+  defer fs.remove_all(dir)
+  dbc_path = plat.join_path(dir, "ev_powertrain.dbc")
+  _ = gen.generate_ev_powertrain_dbc(dbc_path)
+  out_mf4 = plat.join_path(dir, "live_rec.mf4")
+
+  recorder = rec.CanMdfRecorder.new(out_mf4, mw.MdfWriteOptions.new(430, "zstd", false, "live test"))
+  vsrc = vr.VirtualBmsSource.new(0)
+  i: Usize = 0
+  while i < 20
+    batch = Array[cant.CanFrame].new()
+    _ = vsrc.next_batch(batch, 4)
+    j: Usize = 0
+    while j < batch.len
+      t.assert(recorder.push_frame(batch[j]), "ring push ok")
+      j += 1
+    end
+    _ = recorder.drain_ring()
+    i += 1
+  end
+  t.assert_eq_u64(recorder.dropped_frames(), 0, "zero dropped frames")
+  wres = recorder.finish_and_write()
+  match wres
+  when .err(e)
+    t.fail("recorder finish failed: #{e}")
+    return
+  when .ok(_)
+  end
+
+  # Re-open MDF4 and verify zero frame loss + DBC decoding
+  mres = mr.open_mdf(out_mf4)
+  match mres
+  when .err(e)
+    t.fail("reopen live_rec.mf4 failed: #{e}")
+    return
+  when .ok(mdf)
+    defer mdf.close()
+    fres = bx.extract_all_can_frames(mdf)
+    match fres
+    when .err(e)
+      t.fail("extract live frames failed: #{e}")
+      return
+    when .ok(frames)
+      t.assert_eq_u64(frames.len.to_u64, 80, "all 80 frames preserved")
+      dres = dp.load_dbc_file(dbc_path, 0)
+      match dres
+      when .ok(db)
+        series = ds.decode_frames_to_series(frames.as_slice, [db])
+        t.assert(series.len >= 10, "decoded >= 10 live signals via DBC")
+      when .err(e)
+        t.fail("load dbc failed: #{e}")
+      end
+    end
+  end
+
+  # Missing interface should fail cleanly without crashing
+  sh = scan.SocketCanHandle.new("shunt_nonexistent_can99", 0)
+  sr = sh.open()
+  match sr
+  when .ok(_)
+    sh.close()
+    t.fail("nonexistent interface should not open")
+  when .err(_)
+    t.assert(true, "missing SocketCAN interface rejected cleanly")
+  end
+end

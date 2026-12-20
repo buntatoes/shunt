@@ -1,0 +1,134 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Bit-level CAN / CAN-FD signal decoder and encoder for Vector .dbc databases.
+
+import "core/binary" as bin
+import "dbc/ast" as ast
+import "can/types" as cant
+
+struct DecodedSignalValue
+  name: String
+  unit: String
+  raw_u64: U64
+  raw_i64: I64
+  phys_f64: F64
+  label: String
+  in_range: Bool
+end
+
+def decode_signal_raw(data: Slice[U8], sg: ast.DbcSignal) -> U64
+  if sg.is_intel
+    return bin.extract_bits_intel(data, sg.start_bit, sg.bit_len)
+  end
+  bin.extract_bits_motorola(data, sg.start_bit, sg.bit_len)
+end
+
+def decode_signal_physical(data: Slice[U8], sg: ast.DbcSignal) -> DecodedSignalValue
+  raw_u = decode_signal_raw(data, sg)
+  raw_i: I64 = 0
+  phys: F64 = 0.0
+  if sg.val_type == ast.dbc_val_f32 and sg.bit_len == 32
+    phys = bitcast[F32](raw_u.to_u32).to_f64 * sg.factor + sg.offset
+    raw_i = phys.to_i64
+  elsif sg.val_type == ast.dbc_val_f64 and sg.bit_len == 64
+    phys = bitcast[F64](raw_u) * sg.factor + sg.offset
+    raw_i = phys.to_i64
+  elsif sg.is_signed
+    raw_i = bin.sign_extend_u64(raw_u, sg.bit_len)
+    phys = raw_i.to_f64 * sg.factor + sg.offset
+  else
+    raw_i = raw_u.to_i64
+    phys = raw_u.to_f64 * sg.factor + sg.offset
+  end
+  in_rng = true
+  if sg.max_v > sg.min_v
+    in_rng = phys >= sg.min_v and phys <= sg.max_v
+  end
+  lbl = sg.lookup_val_label(raw_i)
+  DecodedSignalValue.new(sg.name, sg.unit, raw_u, raw_i, phys, lbl, in_rng)
+end
+
+def encode_signal_raw(data: Slice[U8], sg: ast.DbcSignal, phys: F64) -> Void
+  raw_u: U64 = 0
+  if sg.val_type == ast.dbc_val_f32 and sg.bit_len == 32
+    fv = ((phys - sg.offset) / sg.factor).to_f32
+    raw_u = bitcast[U32](fv).to_u64
+  elsif sg.val_type == ast.dbc_val_f64 and sg.bit_len == 64
+    dv = (phys - sg.offset) / sg.factor
+    raw_u = bitcast[U64](dv)
+  else
+    scaled = (phys - sg.offset) / sg.factor
+    if sg.is_signed
+      ri = scaled.to_i64
+      raw_u = bitcast[U64](ri)
+    else
+      if scaled < 0.0
+        raw_u = 0
+      else
+        raw_u = scaled.to_u64
+      end
+    end
+  end
+  if sg.is_intel
+    bin.pack_bits_intel(data, sg.start_bit, sg.bit_len, raw_u)
+  else
+    bin.pack_bits_motorola(data, sg.start_bit, sg.bit_len, raw_u)
+  end
+end
+
+def is_signal_active(data: Slice[U8], msg: ast.DbcMessage, sg: ast.DbcSignal) -> Bool
+  if sg.ext_mux.len > 0
+    ei: Usize = 0
+    while ei < sg.ext_mux.len
+      em = sg.ext_mux[ei]
+      sw = msg.find_signal(em.switch_name)
+      if sw != nil
+        sw_val = decode_signal_raw(data, sw)
+        if !em.matches(sw_val)
+          return false
+        end
+      end
+      ei += 1
+    end
+    return true
+  end
+  if !sg.is_multiplexed
+    return true
+  end
+  # Locate standard multiplexor switch ("M")
+  i: Usize = 0
+  while i < msg.signals.len
+    cand = msg.signals[i]
+    if cand.is_mux_switch
+      sw_val = decode_signal_raw(data, cand)
+      return sw_val == sg.mux_value
+    end
+    i += 1
+  end
+  true
+end
+
+def decode_frame(db: ast.DbcDatabase, fr: cant.CanFrame) -> Array[DecodedSignalValue]
+  out = Array[DecodedSignalValue].new()
+  mopt = db.find_message(fr.can_id, cant.can_frame_is_ext(fr))
+  if mopt == nil
+    return out
+  end
+  msg = mopt
+  n = fr.len.to_usize
+  if n > 64
+    n = 64
+  end
+  fr_data = fr.data
+  data_sl = fr_data.as_slice.slice(0, n)
+  i: Usize = 0
+  while i < msg.signals.len
+    sg = msg.signals[i]
+    if is_signal_active(data_sl, msg, sg)
+      out.push(decode_signal_physical(data_sl, sg))
+    end
+    i += 1
+  end
+  out
+end

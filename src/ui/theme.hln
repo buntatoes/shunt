@@ -1,0 +1,178 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Shunt lab-instrument color themes, trace palette, and SI/hex formatting helpers.
+
+import "std/math" as math
+import "hlgraphics/color" as col
+import "hlgui/src/theme" as hth
+
+def shunt_theme_dark() -> col.Theme
+  t = hth.theme_dark()
+  t.bg = col.rgb(13, 17, 23)
+  t.bg_bottom = col.rgb(16, 21, 29)
+  t.panel_bg = col.rgb(22, 28, 38)
+  t.panel_border = col.rgb(42, 53, 72)
+  t.input_bg = col.rgb(15, 20, 28)
+  t.accent = col.rgb(56, 189, 248)
+  t.accent_hover = col.rgb(103, 211, 255)
+  t.accent_active = col.rgb(28, 152, 214)
+  t.success = col.rgb(52, 211, 153)
+  t.warning = col.rgb(251, 191, 36)
+  t.danger = col.rgb(248, 113, 113)
+  t.text = col.rgb(230, 237, 246)
+  t.text_muted = col.rgb(139, 155, 178)
+  t
+end
+
+def shunt_theme_light() -> col.Theme
+  hth.theme_light()
+end
+
+def shunt_theme_high_contrast() -> col.Theme
+  hth.theme_high_contrast()
+end
+
+def trace_color(idx: U32) -> col.Color
+  m = idx % 8
+  if m == 0
+    return col.rgb(56, 189, 248)
+  elsif m == 1
+    return col.rgb(251, 191, 36)
+  elsif m == 2
+    return col.rgb(52, 211, 153)
+  elsif m == 3
+    return col.rgb(248, 113, 113)
+  elsif m == 4
+    return col.rgb(167, 139, 250)
+  elsif m == 5
+    return col.rgb(251, 146, 60)
+  elsif m == 6
+    return col.rgb(244, 114, 182)
+  end
+  col.rgb(148, 210, 189)
+end
+
+# Diverging cell-voltage color centered at pack mean (blue=low/weak, green=nominal, amber/red=high).
+def cell_voltage_heat_color(v: F64, mean_v: F64, v_min_warn: F64, v_max_warn: F64) -> col.Color
+  if !math.is_finite_f64(v)
+    return col.rgb(60, 68, 82)
+  end
+  if v <= v_min_warn
+    return col.rgb(220, 68, 68)
+  end
+  if v >= v_max_warn
+    return col.rgb(235, 110, 45)
+  end
+  diff_mv = (v - mean_v) * 1000.0
+  # Clamp +/- 80 mV into normalized -1..+1
+  norm = diff_mv / 80.0
+  if norm < -1.0
+    norm = -1.0
+  end
+  if norm > 1.0
+    norm = 1.0
+  end
+  if norm < 0.0
+    t = 0.0 - norm
+    r = (36.0 + (48.0 - 36.0) * t).to_i32
+    g = (132.0 + (98.0 - 132.0) * t).to_i32
+    b = (96.0 + (214.0 - 96.0) * t).to_i32
+    return col.rgb(r.to_u8, g.to_u8, b.to_u8)
+  end
+  t = norm
+  r = (36.0 + (218.0 - 36.0) * t).to_i32
+  g = (132.0 + (165.0 - 132.0) * t).to_i32
+  b = (96.0 + (38.0 - 96.0) * t).to_i32
+  col.rgb(r.to_u8, g.to_u8, b.to_u8)
+end
+
+def temp_heat_color(temp_c: F64) -> col.Color
+  if !math.is_finite_f64(temp_c)
+    return col.rgb(60, 68, 82)
+  end
+  # Map 20 C (cool teal) -> 35 C (amber) -> 55 C (red)
+  norm = (temp_c - 20.0) / 35.0
+  if norm < 0.0
+    norm = 0.0
+  end
+  if norm > 1.0
+    norm = 1.0
+  end
+  if norm < 0.5
+    t = norm * 2.0
+    r = (38.0 + (215.0 - 38.0) * t).to_i32
+    g = (138.0 + (165.0 - 138.0) * t).to_i32
+    b = (168.0 + (35.0 - 168.0) * t).to_i32
+    return col.rgb(r.to_u8, g.to_u8, b.to_u8)
+  end
+  t = (norm - 0.5) * 2.0
+  r = (215.0 + (225.0 - 215.0) * t).to_i32
+  g = (165.0 + (62.0 - 165.0) * t).to_i32
+  b = (35.0 + (55.0 - 35.0) * t).to_i32
+  col.rgb(r.to_u8, g.to_u8, b.to_u8)
+end
+
+def fmt_f64(v: F64, decimals: I32 = 2) -> String
+  if !math.is_finite_f64(v)
+    return "NaN"
+  end
+  neg = v < 0.0
+  av = v
+  if neg
+    av = 0.0 - av
+  end
+  mult: I64 = 100
+  if decimals == 1
+    mult = 10
+  elsif decimals == 3
+    mult = 1000
+  elsif decimals == 0
+    mult = 1
+  end
+  scaled = (av * mult.to_f64 + 0.5).to_i64
+  w = scaled / mult
+  f = scaled % mult
+  pfx = ""
+  if neg and scaled > 0
+    pfx = "-"
+  end
+  if decimals == 0
+    return "#{pfx}#{w}"
+  end
+  fstr = "#{f}"
+  while fstr.len < decimals.to_usize
+    fstr = "0#{fstr}"
+  end
+  "#{pfx}#{w}.#{fstr}"
+end
+
+def fmt_hex_id(id: U32, is_ext: Bool) -> String
+  digits = "0123456789ABCDEF"
+  width: Usize = 3
+  if is_ext
+    width = 8
+  end
+  out = Array[U8].new()
+  out.push(48)
+  out.push(120)
+  shift = (width - 1) * 4
+  i: Usize = 0
+  while i < width
+    nib = ((id >> shift.to_u32) & 0xF).to_usize
+    out.push(digits[nib])
+    if shift >= 4
+      shift -= 4
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def fmt_hex_byte(b: U8) -> String
+  digits = "0123456789ABCDEF"
+  out = Array[U8].new()
+  out.push(digits[(b >> 4).to_usize])
+  out.push(digits[(b & 0xF).to_usize])
+  out.as_slice.to_string
+end

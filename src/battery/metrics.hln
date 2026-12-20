@@ -1,0 +1,416 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Battery pack metrics: cell V/T min/max/spread, power, C-rate, trapezoidal Ah/Wh
+# integration with invalidation-gap clamping, and step-edge DC internal resistance.
+
+import "std/math" as math
+import "core/signal" as sig
+import "battery/pack_map" as pm
+
+struct PackSnapshot
+  t_s: F64
+  pack_v: F64
+  pack_i: F64
+  power_kw: F64
+  c_rate: F64
+  soc_pct: F64
+  v_min: F64
+  v_max: F64
+  v_mean: F64
+  v_spread_mv: F64
+  weak_cell_idx: I32
+  strong_cell_idx: I32
+  t_min: F64
+  t_max: F64
+  t_spread_c: F64
+  hot_probe_idx: I32
+  cool_probe_idx: I32
+  cell_voltages: Array[F64]
+  cell_temps: Array[F64]
+end
+
+struct PackKpis
+  duration_s: F64
+  ah_charge: F64
+  ah_discharge: F64
+  ah_net: F64
+  wh_charge: F64
+  wh_discharge: F64
+  coulombic_eff_pct: F64
+  energy_eff_pct: F64
+  v_cell_min: F64
+  v_cell_max: F64
+  max_spread_mv: F64
+  weakest_cell_1based: I32
+  t_max_c: F64
+  max_t_spread_c: F64
+  peak_charge_a: F64
+  peak_discharge_a: F64
+  peak_c_rate: F64
+  r_int_mohm_est: F64
+  invalid_gaps_skipped: U64
+end
+
+def snapshot_at_time(
+    series_list: Array[sig.SignalSeries],
+    map: pm.PackChannelMap,
+    prof: pm.BatteryProfile,
+    t_s: F64
+  ) -> PackSnapshot
+  c_vs = Array[F64].new()
+  c_ts = Array[F64].new()
+  v_min = math.f64_pos_inf()
+  v_max = 0.0 - math.f64_pos_inf()
+  v_sum = 0.0
+  v_cnt: Usize = 0
+  weak_i: I32 = -1
+  strong_i: I32 = -1
+
+  ci: Usize = 0
+  while ci < map.cell_voltage_indices.len
+    s = series_list[map.cell_voltage_indices[ci]]
+    v = s.value_at(t_s)
+    c_vs.push(v)
+    if math.is_finite_f64(v)
+      v_sum += v
+      v_cnt += 1
+      if v < v_min
+        v_min = v
+        weak_i = ci.to_i32
+      end
+      if v > v_max
+        v_max = v
+        strong_i = ci.to_i32
+      end
+    end
+    ci += 1
+  end
+  v_mean = math.f64_nan()
+  v_spread = 0.0
+  if v_cnt > 0
+    v_mean = v_sum / v_cnt.to_f64
+    v_spread = (v_max - v_min) * 1000.0
+  else
+    v_min = math.f64_nan()
+    v_max = math.f64_nan()
+  end
+
+  t_min = math.f64_pos_inf()
+  t_max = 0.0 - math.f64_pos_inf()
+  hot_i: I32 = -1
+  cool_i: I32 = -1
+  t_cnt: Usize = 0
+  ti: Usize = 0
+  while ti < map.cell_temp_indices.len
+    s = series_list[map.cell_temp_indices[ti]]
+    tv = s.value_at(t_s)
+    c_ts.push(tv)
+    if math.is_finite_f64(tv)
+      t_cnt += 1
+      if tv < t_min
+        t_min = tv
+        cool_i = ti.to_i32
+      end
+      if tv > t_max
+        t_max = tv
+        hot_i = ti.to_i32
+      end
+    end
+    ti += 1
+  end
+  t_spread = 0.0
+  if t_cnt > 0
+    t_spread = t_max - t_min
+  else
+    t_min = math.f64_nan()
+    t_max = math.f64_nan()
+  end
+
+  pv = math.f64_nan()
+  if map.pack_v_idx >= 0 and map.pack_v_idx.to_usize < series_list.len
+    pv = series_list[map.pack_v_idx.to_usize].value_at(t_s)
+  elsif v_cnt > 0
+    pv = v_sum
+  end
+  pi = 0.0
+  if map.pack_i_idx >= 0 and map.pack_i_idx.to_usize < series_list.len
+    pi = series_list[map.pack_i_idx.to_usize].value_at(t_s) * prof.charge_sign
+  end
+  soc = math.f64_nan()
+  if map.soc_idx >= 0 and map.soc_idx.to_usize < series_list.len
+    soc = series_list[map.soc_idx.to_usize].value_at(t_s)
+  end
+  pwr = 0.0
+  if math.is_finite_f64(pv) and math.is_finite_f64(pi)
+    pwr = (pv * pi) / 1000.0
+  end
+  cr = 0.0
+  if prof.nominal_capacity_ah > 0.0 and math.is_finite_f64(pi)
+    cr = pi / prof.nominal_capacity_ah
+  end
+  PackSnapshot.new(
+    t_s,
+    pv,
+    pi,
+    pwr,
+    cr,
+    soc,
+    v_min,
+    v_max,
+    v_mean,
+    v_spread,
+    weak_i,
+    strong_i,
+    t_min,
+    t_max,
+    t_spread,
+    hot_i,
+    cool_i,
+    c_vs,
+    c_ts
+  )
+end
+
+def compute_pack_kpis(
+    series_list: Array[sig.SignalSeries],
+    map: pm.PackChannelMap,
+    prof: pm.BatteryProfile,
+    t_lo: F64 = 0.0,
+    t_hi: F64 = 0.0,
+    use_window: Bool = false
+  ) -> PackKpis
+  ah_chg: F64 = 0.0
+  ah_dis: F64 = 0.0
+  wh_chg: F64 = 0.0
+  wh_dis: F64 = 0.0
+  gaps: U64 = 0
+  peak_chg: F64 = 0.0
+  peak_dis: F64 = 0.0
+  r_sum: F64 = 0.0
+  r_cnt: Usize = 0
+
+  # Integrate Ah/Wh along Pack_I timestamps using trapezoidal rule with gap clamping
+  dur: F64 = 0.0
+  if map.pack_i_idx >= 0 and map.pack_i_idx.to_usize < series_list.len
+    i_ser = series_list[map.pack_i_idx.to_usize]
+    has_v = map.pack_v_idx >= 0 and map.pack_v_idx.to_usize < series_list.len
+    n = i_ser.len()
+    prev_ok = false
+    prev_t = 0.0
+    prev_i = 0.0
+    prev_v = 0.0
+    first_t = 0.0
+    last_t = 0.0
+    seen_t = false
+    k: Usize = 0
+    while k < n
+      t = i_ser.times_s[k]
+      if !use_window or (t >= t_lo and t <= t_hi)
+        if !seen_t
+          first_t = t
+          seen_t = true
+        end
+        last_t = t
+        cur_inv = k < i_ser.invalid.len and i_ser.invalid[k]
+        cur_i = i_ser.values[k] * prof.charge_sign
+        cur_v = 0.0
+        if has_v
+          cur_v = series_list[map.pack_v_idx.to_usize].value_at(t)
+        end
+        if cur_inv or !math.is_finite_f64(cur_i)
+          gaps += 1
+          prev_ok = false
+        else
+          if cur_i > peak_chg
+            peak_chg = cur_i
+          end
+          if cur_i < peak_dis
+            peak_dis = cur_i
+          end
+          if prev_ok
+            dt = t - prev_t
+            if dt > 0.0 and dt <= prof.max_dt_gap_s
+              dt_h = dt / 3600.0
+              avg_i = 0.5 * (prev_i + cur_i)
+              if avg_i >= 0.0
+                ah_chg += avg_i * dt_h
+              else
+                ah_dis += (0.0 - avg_i) * dt_h
+              end
+              if has_v and math.is_finite_f64(prev_v) and math.is_finite_f64(cur_v)
+                avg_p = 0.5 * (prev_v * prev_i + cur_v * cur_i)
+                if avg_p >= 0.0
+                  wh_chg += avg_p * dt_h
+                else
+                  wh_dis += (0.0 - avg_p) * dt_h
+                end
+                # Step-edge DC internal resistance estimate (|dI| >= 15 A)
+                di = cur_i - prev_i
+                dv = cur_v - prev_v
+                if math.abs_f64(di) >= 15.0 and dv * di > 0.0
+                  r_ohm = math.abs_f64(dv / di)
+                  if r_ohm > 0.001 and r_ohm < 5.0
+                    r_sum += r_ohm * 1000.0
+                    r_cnt += 1
+                  end
+                end
+              end
+            elsif dt > prof.max_dt_gap_s
+              gaps += 1
+            end
+          end
+          prev_ok = true
+          prev_t = t
+          prev_i = cur_i
+          prev_v = cur_v
+        end
+      end
+      k += 1
+    end
+    if seen_t and last_t > first_t
+      dur = last_t - first_t
+    end
+  end
+
+  # Cell voltage extrema & worst cell spread across recording
+  vmin_all = math.f64_pos_inf()
+  vmax_all = 0.0 - math.f64_pos_inf()
+  max_spread_mv: F64 = 0.0
+  weakest_1based: I32 = -1
+  if map.cell_voltage_indices.len > 0
+    ref_s = series_list[map.cell_voltage_indices[0]]
+    step: Usize = 1
+    if ref_s.len() > 2000
+      step = ref_s.len() / 2000
+    end
+    si: Usize = 0
+    while si < ref_s.len()
+      t = ref_s.times_s[si]
+      if !use_window or (t >= t_lo and t <= t_hi)
+        s_min = math.f64_pos_inf()
+        s_max = 0.0 - math.f64_pos_inf()
+        s_wi: I32 = -1
+        ci: Usize = 0
+        while ci < map.cell_voltage_indices.len
+          cv = series_list[map.cell_voltage_indices[ci]].value_at(t)
+          if math.is_finite_f64(cv)
+            if cv < vmin_all
+              vmin_all = cv
+            end
+            if cv > vmax_all
+              vmax_all = cv
+            end
+            if cv < s_min
+              s_min = cv
+              s_wi = (ci + 1).to_i32
+            end
+            if cv > s_max
+              s_max = cv
+            end
+          end
+          ci += 1
+        end
+        if math.is_finite_f64(s_min) and math.is_finite_f64(s_max)
+          sp = (s_max - s_min) * 1000.0
+          if sp > max_spread_mv
+            max_spread_mv = sp
+            weakest_1based = s_wi
+          end
+        end
+      end
+      si += step
+    end
+  end
+  if !math.is_finite_f64(vmin_all)
+    vmin_all = math.f64_nan()
+    vmax_all = math.f64_nan()
+  end
+
+  tmax_all = 0.0 - math.f64_pos_inf()
+  max_t_spread: F64 = 0.0
+  if map.cell_temp_indices.len > 0
+    ref_t = series_list[map.cell_temp_indices[0]]
+    step_t: Usize = 1
+    if ref_t.len() > 1000
+      step_t = ref_t.len() / 1000
+    end
+    si: Usize = 0
+    while si < ref_t.len()
+      t = ref_t.times_s[si]
+      if !use_window or (t >= t_lo and t <= t_hi)
+        t_lo_s = math.f64_pos_inf()
+        t_hi_s = 0.0 - math.f64_pos_inf()
+        ti: Usize = 0
+        while ti < map.cell_temp_indices.len
+          tv = series_list[map.cell_temp_indices[ti]].value_at(t)
+          if math.is_finite_f64(tv)
+            if tv > tmax_all
+              tmax_all = tv
+            end
+            if tv < t_lo_s
+              t_lo_s = tv
+            end
+            if tv > t_hi_s
+              t_hi_s = tv
+            end
+          end
+          ti += 1
+        end
+        if math.is_finite_f64(t_lo_s) and math.is_finite_f64(t_hi_s)
+          tsp = t_hi_s - t_lo_s
+          if tsp > max_t_spread
+            max_t_spread = tsp
+          end
+        end
+      end
+      si += step_t
+    end
+  end
+  if !math.is_finite_f64(tmax_all)
+    tmax_all = math.f64_nan()
+  end
+
+  c_eff = 0.0
+  if ah_chg > 0.0
+    c_eff = (ah_dis / ah_chg) * 100.0
+  end
+  e_eff = 0.0
+  if wh_chg > 0.0
+    e_eff = (wh_dis / wh_chg) * 100.0
+  end
+  peak_abs = peak_chg
+  if (0.0 - peak_dis) > peak_abs
+    peak_abs = 0.0 - peak_dis
+  end
+  peak_c = 0.0
+  if prof.nominal_capacity_ah > 0.0
+    peak_c = peak_abs / prof.nominal_capacity_ah
+  end
+  r_est = math.f64_nan()
+  if r_cnt > 0
+    r_est = r_sum / r_cnt.to_f64
+  end
+
+  PackKpis.new(
+    dur,
+    ah_chg,
+    ah_dis,
+    ah_chg - ah_dis,
+    wh_chg,
+    wh_dis,
+    c_eff,
+    e_eff,
+    vmin_all,
+    vmax_all,
+    max_spread_mv,
+    weakest_1based,
+    tmax_all,
+    max_t_spread,
+    peak_chg,
+    peak_dis,
+    peak_c,
+    r_est,
+    gaps
+  )
+end

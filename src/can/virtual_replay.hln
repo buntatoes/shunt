@@ -1,0 +1,139 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Cross-platform deterministic virtual EV/BMS CAN-FD source and MDF4 replay stream.
+
+import "std/math" as math
+import "os/platform" as plat
+import "core/binary" as bin
+import "can/types" as cant
+
+class VirtualBmsSource
+  step: I64
+  start_ns: I64
+  bus: U16
+  soc_pct: F64
+
+  def initialize(bus: U16 = 0)
+    @step = 0
+    @start_ns = plat.wall_now_ns()
+    @bus = bus
+    @soc_pct = 62.0
+  end
+
+  def next_batch(out: Array[cant.CanFrame], count: Usize = 4) -> Usize
+    emitted: Usize = 0
+    while emitted < count
+      t_s = @step.to_f64 * 0.05
+      ts_ns = @start_ns + @step * 50000000
+      kind = @step % 4
+      fr = cant.can_frame_empty()
+      fr.timestamp_ns = ts_ns
+      fr.bus = @bus
+
+      if kind == 0
+        # 0x100 BMS_PackStatus (Intel)
+        fr.can_id = 0x100
+        fr.dlc = 8
+        fr.len = 8
+        cur = math.sin_f64(t_s * 0.7) * 55.0
+        @soc_pct = @soc_pct + cur * 0.0002
+        if @soc_pct < 10.0
+          @soc_pct = 10.0
+        end
+        if @soc_pct > 99.0
+          @soc_pct = 99.0
+        end
+        pv = 355.0 + @soc_pct * 0.45 + cur * 0.08
+        d = fr.data.as_slice
+        bin.pack_bits_intel(d, 0, 16, (pv * 10.0).to_i64.to_u64)
+        bin.pack_bits_intel(d, 16, 16, bitcast[U64]((cur * 10.0).to_i64) & 0xFFFF)
+        bin.pack_bits_intel(d, 32, 8, (@soc_pct * 2.0).to_i64.to_u64)
+        st: U64 = 2
+        if cur < 0.0
+          st = 3
+        end
+        bin.pack_bits_intel(d, 40, 4, st)
+        bin.pack_bits_intel(d, 44, 1, 1)
+      elsif kind == 1
+        # 0x200 INV_MotorData (Motorola sawtooth)
+        fr.can_id = 0x200
+        fr.dlc = 8
+        fr.len = 8
+        rpm = (3200.0 + math.sin_f64(t_s * 0.9) * 1800.0).to_i64
+        tq = ((95.0 + math.cos_f64(t_s * 0.6) * 50.0) * 2.0).to_i64
+        d = fr.data.as_slice
+        bin.pack_bits_motorola(d, 7, 16, bitcast[U64](rpm) & 0xFFFF)
+        bin.pack_bits_motorola(d, 23, 12, bitcast[U64](tq) & 0xFFF)
+      elsif kind == 2
+        # 0x300 BMS_CellMux
+        fr.can_id = 0x300
+        fr.dlc = 8
+        fr.len = 8
+        mux = ((@step / 4) % 3).to_u64
+        d = fr.data.as_slice
+        bin.pack_bits_intel(d, 0, 8, mux)
+        if mux == 0
+          bin.pack_bits_intel(d, 8, 16, 3790 + (@step % 7).to_u64)
+          bin.pack_bits_intel(d, 24, 16, 3805)
+        elsif mux == 1
+          bin.pack_bits_intel(d, 8, 16, 3740)
+          bin.pack_bits_intel(d, 24, 16, 3800)
+        else
+          bin.pack_bits_intel(d, 8, 16, 338)
+        end
+      else
+        # 0x400 Extended CAN-FD 64-byte frame with BRS
+        fr.can_id = 0x400
+        fr.dlc = 15
+        fr.len = 64
+        fr.flags = cant.can_flag_ext | cant.can_flag_fd | cant.can_flag_brs
+        d = fr.data.as_slice
+        bin.pack_bits_intel(d, 0, 32, (48000 + @step * 2).to_u64)
+        mv: F32 = (3.78 + math.sin_f64(t_s) * 0.05).to_f32
+        bin.pack_bits_intel(d, 32, 32, bitcast[U32](mv).to_u64)
+        iso: F64 = 12400.0 + math.cos_f64(t_s * 0.2) * 150.0
+        bin.pack_bits_intel(d, 64, 64, bitcast[U64](iso))
+        bin.pack_bits_intel(d, 128, 8, (@step % 4).to_u64)
+        bin.pack_bits_intel(d, 136, 16, 3808)
+      end
+
+      out.push(fr)
+      @step += 1
+      emitted += 1
+    end
+    emitted
+  end
+end
+
+class FrameReplaySource
+  frames: Array[cant.CanFrame]
+  cursor: Usize
+  loop_enabled: Bool
+
+  def initialize(frames: Array[cant.CanFrame], loop_enabled: Bool = true)
+    @frames = frames
+    @cursor = 0
+    @loop_enabled = loop_enabled
+  end
+
+  def next_batch(out: Array[cant.CanFrame], count: Usize = 4) -> Usize
+    if @frames.len == 0
+      return 0
+    end
+    n: Usize = 0
+    while n < count
+      if @cursor >= @frames.len
+        if @loop_enabled
+          @cursor = 0
+        else
+          break
+        end
+      end
+      out.push(@frames[@cursor])
+      @cursor += 1
+      n += 1
+    end
+    n
+  end
+end

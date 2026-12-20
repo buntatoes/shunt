@@ -1,0 +1,176 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# CAN / CAN-FD bus trace tab with filterable frame table and byte/bit-layout inspector.
+
+import "std/str" as str
+import "hlgraphics/color" as col
+import "hlgraphics/canvas" as cv
+import "hlgui/src/ui" as ui
+import "can/types" as cant
+import "dbc/codec" as dc
+import "dbc/decode_stream" as ds
+import "ui/theme" as th
+import "ui/state" as st_mod
+
+def frame_flags_str(fr: cant.CanFrame) -> String
+  out = ""
+  if cant.can_frame_is_ext(fr)
+    out = "EXT"
+  end
+  if cant.can_frame_is_fd(fr)
+    if out.len > 0
+      out = "#{out} FD"
+    else
+      out = "FD"
+    end
+  end
+  if cant.can_frame_is_brs(fr)
+    out = "#{out} BRS"
+  end
+  if cant.can_frame_is_err(fr)
+    out = "#{out} ERR"
+  end
+  if out.len == 0
+    return "STD"
+  end
+  out
+end
+
+def frame_hex_preview(fr: cant.CanFrame, max_bytes: Usize = 8) -> String
+  n = fr.len.to_usize
+  if n > max_bytes
+    n = max_bytes
+  end
+  out = ""
+  i: Usize = 0
+  while i < n
+    hx = th.fmt_hex_byte(fr.data[i])
+    if i == 0
+      out = hx
+    else
+      out = "#{out} #{hx}"
+    end
+    i += 1
+  end
+  if fr.len.to_usize > max_bytes
+    out = "#{out} .."
+  end
+  out
+end
+
+def draw_can_tab(u: ui.Ui, app: st_mod.AppState, height: I32) -> Void
+  _ = height
+  u.hstack(38, 8) do |row|
+    app.can_filter = row.text_input("Filter ID/Name", app.can_filter)
+    row.badge("#{app.can_frames.len} frames", u.theme.accent)
+    row.badge("#{app.dbcs.len} DBC", u.theme.success)
+  end
+
+  # Filter frames (cap visible table rows for fast software rasterization)
+  filtered_idxs = Array[Usize].new()
+  fi: Usize = 0
+  while fi < app.can_frames.len and filtered_idxs.len < 60
+    fr = app.can_frames[fi]
+    id_s = th.fmt_hex_id(fr.can_id, cant.can_frame_is_ext(fr))
+    msg_name = ""
+    db_opt = ds.find_dbc_for_bus(app.dbcs, fr.bus)
+    if db_opt != nil
+      mopt = db_opt.find_message(fr.can_id, cant.can_frame_is_ext(fr))
+      if mopt != nil
+        msg_name = mopt.name
+      end
+    end
+    if app.can_filter.len == 0 or str.index_of(id_s, app.can_filter) != nil or str.index_of(msg_name, app.can_filter) != nil
+      filtered_idxs.push(fi)
+    end
+    fi += 1
+  end
+
+  cols = Array[ui.TableColumn].new()
+  cols.push(ui.TableColumn.new("#", 38, false))
+  cols.push(ui.TableColumn.new("Time (s)", 78, false))
+  cols.push(ui.TableColumn.new("Bus", 44, false))
+  cols.push(ui.TableColumn.new("CAN ID", 108, false))
+  cols.push(ui.TableColumn.new("Message", 148, false))
+  cols.push(ui.TableColumn.new("Flags", 92, false))
+  cols.push(ui.TableColumn.new("Len", 42, false))
+  cols.push(ui.TableColumn.new("Hex Payload", 198, false))
+  cols.push(ui.TableColumn.new("Decoded", 0, false))
+
+  t0: I64 = 0
+  if app.can_frames.len > 0
+    t0 = app.can_frames[0].timestamp_ns
+  end
+  rows = Array[Array[String]].new()
+  ri: Usize = 0
+  while ri < filtered_idxs.len and ri < 12
+    idx = filtered_idxs[ri]
+    fr = app.can_frames[idx]
+    rel = (fr.timestamp_ns - t0).to_f64 / 1000000000.0
+    mname = "-"
+    db_opt = ds.find_dbc_for_bus(app.dbcs, fr.bus)
+    if db_opt != nil
+      mopt = db_opt.find_message(fr.can_id, cant.can_frame_is_ext(fr))
+      if mopt != nil
+        mname = mopt.name
+      end
+    end
+    r = Array[String].new()
+    r.push("#{idx}")
+    r.push(th.fmt_f64(rel, 3))
+    r.push("#{fr.bus}")
+    r.push(th.fmt_hex_id(fr.can_id, cant.can_frame_is_ext(fr)))
+    r.push(mname)
+    r.push(frame_flags_str(fr))
+    r.push("#{fr.len}")
+    r.push(frame_hex_preview(fr, 8))
+    r.push(ds.format_frame_summary(app.dbcs, fr))
+    rows.push(r)
+    ri += 1
+  end
+  tres = u.table("can_trace_tbl", cols, rows, app.selected_frame_idx, 330)
+  if tres.clicked and tres.selected_row >= 0
+    app.selected_frame_idx = tres.selected_row
+  end
+
+  # Selected Frame Byte & Decoded Signal Inspector
+  insp_vp = u.viewport_box(0, 150)
+  c = &u.canvas
+  cv.canvas_fill_rounded_rect(c, insp_vp, 8, u.theme.input_bg, 1, u.theme.panel_border)
+  if app.selected_frame_idx >= 0 and app.selected_frame_idx.to_usize < filtered_idxs.len
+    fr = app.can_frames[filtered_idxs[app.selected_frame_idx.to_usize]]
+    id_s = th.fmt_hex_id(fr.can_id, cant.can_frame_is_ext(fr))
+    cv.canvas_draw_text_px(c, insp_vp.x + 12, insp_vp.y + 8, "Frame Inspector: #{id_s}  [#{frame_flags_str(fr)}]  len=#{fr.len} bytes", 12, true, u.theme.text)
+    show_bytes = fr.len.to_usize
+    if show_bytes > 16
+      show_bytes = 16
+    end
+    bi: Usize = 0
+    while bi < show_bytes
+      bx = insp_vp.x + 12 + bi.to_i32 * 40
+      by = insp_vp.y + 30
+      cv.canvas_fill_rounded_rect(c, cv.Rect.new(bx, by, 36, 30), 4, u.theme.panel_bg, 1, u.theme.panel_border)
+      cv.canvas_draw_text_px(c, bx + 6, by + 2, "B#{bi}", 9, false, u.theme.text_muted)
+      cv.canvas_draw_text_px(c, bx + 8, by + 13, th.fmt_hex_byte(fr.data[bi]), 11, true, u.theme.accent)
+      bi += 1
+    end
+    db_opt = ds.find_dbc_for_bus(app.dbcs, fr.bus)
+    if db_opt != nil
+      vals = dc.decode_frame(db_opt, fr)
+      vi: Usize = 0
+      while vi < vals.len and vi < 6
+        dv = vals[vi]
+        vy = insp_vp.y + 68 + vi.to_i32 * 13
+        extra = ""
+        if dv.label.len > 0
+          extra = " (#{dv.label})"
+        end
+        cv.canvas_draw_text_px(c, insp_vp.x + 14, vy, "#{dv.name}: #{th.fmt_f64(dv.phys_f64, 3)} #{dv.unit}#{extra}   [raw=#{dv.raw_i64}]", 11, false, u.theme.text)
+        vi += 1
+      end
+    end
+  else
+    cv.canvas_draw_text_px(c, insp_vp.x + 12, insp_vp.y + 20, "No CAN frames loaded.", 12, false, u.theme.text_muted)
+  end
+end

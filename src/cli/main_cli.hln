@@ -1,0 +1,600 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Shared headless CLI dispatcher for shunt-cli and shunt subcommand mode.
+
+import "std/fs" as fs
+import "std/str" as str
+import "std/math" as math
+import "std/time" as tm
+import "core/signal" as sig
+import "mdf/types" as mt
+import "mdf/reader" as mr
+import "mdf/writer" as mw
+import "mdf/bus_extract" as bx
+import "dbc/ast" as dast
+import "dbc/parser" as dp
+import "dbc/decode_stream" as ds
+import "battery/pack_map" as pm
+import "battery/metrics" as bm
+import "battery/cycles" as cyc
+import "export/csv_json" as cj
+import "export/parquet" as pq
+import "can/types" as cant
+import "can/socketcan_linux" as scan
+import "can/virtual_replay" as vr
+import "can/recorder" as rec
+import "fixtures/generator" as gen
+
+extern "C" def cli_puts(s: Ptr[U8]) -> I32 = "puts"
+extern "C" def cli_eputs(s: Ptr[U8]) -> Void = "hl_eputs"
+
+def out_line(s: String) -> Void
+  _ = cli_puts(s.cstr)
+end
+
+def err_line(s: String) -> Void
+  cli_eputs(s.cstr)
+end
+
+def fmt2(v: F64) -> String
+  if !math.is_finite_f64(v)
+    return "NaN"
+  end
+  neg = v < 0.0
+  av = v
+  if neg
+    av = 0.0 - av
+  end
+  scaled = (av * 100.0 + 0.5).to_i64
+  w = scaled / 100
+  f = scaled % 100
+  pfx = ""
+  if neg and scaled > 0
+    pfx = "-"
+  end
+  if f < 10
+    return "#{pfx}#{w}.0#{f}"
+  end
+  "#{pfx}#{w}.#{f}"
+end
+
+def parse_bus_dbc_spec(spec: String) -> Array[dast.DbcDatabase]
+  dbs = Array[dast.DbcDatabase].new()
+  # Accept "path.dbc" (bus 0) or "1:path.dbc" (bus 1)
+  bus: U16 = 0
+  path = spec
+  colon = str.index_of(spec, ":")
+  if colon != nil and colon == 1 and spec[0] >= 48 and spec[0] <= 57
+    bus = (spec[0] - 48).to_u16
+    path = spec.slice(2, spec.len).to_string
+  end
+  dr = dp.load_dbc_file(path, bus)
+  match dr
+  when .ok(db)
+    dbs.push(db)
+  when .err(e)
+    err_line("error: #{e}")
+  end
+  dbs
+end
+
+def parse_opt_value(args: Array[String], flag: String, default_val: String) -> String
+  i: Usize = 0
+  while i + 1 < args.len
+    if args[i] == flag
+      return args[i + 1]
+    end
+    i += 1
+  end
+  default_val
+end
+
+def has_flag(args: Array[String], flag: String) -> Bool
+  i: Usize = 0
+  while i < args.len
+    if args[i] == flag
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def parse_simple_f64(s: String, fallback: F64) -> F64
+  if s.len == 0
+    return fallback
+  end
+  neg = false
+  i: Usize = 0
+  if s[0] == 45
+    neg = true
+    i = 1
+  elsif s[0] == 43
+    i = 1
+  end
+  val: F64 = 0.0
+  seen = false
+  while i < s.len and s[i] >= 48 and s[i] <= 57
+    val = val * 10.0 + (s[i] - 48).to_f64
+    i += 1
+    seen = true
+  end
+  if i < s.len and s[i] == 46
+    i += 1
+    pl: F64 = 0.1
+    while i < s.len and s[i] >= 48 and s[i] <= 57
+      val = val + (s[i] - 48).to_f64 * pl
+      pl = pl * 0.1
+      i += 1
+      seen = true
+    end
+  end
+  if !seen
+    return fallback
+  end
+  if neg
+    return 0.0 - val
+  end
+  val
+end
+
+def load_series_from_mdf(mdf: mr.MdfFile, dbc_spec: String, filter_pat: String) -> Array[sig.SignalSeries]
+  out = Array[sig.SignalSeries].new()
+  chans = mdf.list_all_channels()
+  i: Usize = 0
+  while i < chans.len
+    ch = chans[i]
+    if !ch.is_master() and !ch.is_composite_member
+      if filter_pat.len == 0 or str.index_of(ch.name, filter_pat) != nil
+        sr = mdf.read_channel_series(ch)
+        match sr
+        when .ok(s)
+          out.push(s)
+        when .err(_)
+        end
+      end
+    end
+    i += 1
+  end
+  if dbc_spec.len > 0
+    dbs = parse_bus_dbc_spec(dbc_spec)
+    if dbs.len > 0
+      fr_res = bx.extract_all_can_frames(mdf)
+      match fr_res
+      when .ok(frames)
+        dec_s = ds.decode_frames_to_series(frames.as_slice, dbs)
+        di: Usize = 0
+        while di < dec_s.len
+          if filter_pat.len == 0 or str.index_of(dec_s[di].name, filter_pat) != nil
+            out.push(dec_s[di])
+          end
+          di += 1
+        end
+      when .err(_)
+      end
+    end
+  end
+  out
+end
+
+def print_cli_help() -> Void
+  out_line("shunt 0.1.0 - Automotive & Battery Lab ASAM MDF4/MDF4.3 + CAN DBC Tool")
+  out_line("Usage:")
+  out_line("  shunt [file.mf4] [file.dbc]                    Launch desktop GUI")
+  out_line("  shunt --headless <out.ppm> [--tab <name>]      Render headless UI snapshot")
+  out_line("  shunt-cli <subcommand> [options]")
+  out_line("")
+  out_line("Subcommands:")
+  out_line("  inspect <file.mf4>                             Show version, blocks, compression, events, attachments")
+  out_line("  stats <file.mf4> [--channel <pat>] [--dbc ...] Compute per-channel min/max/mean/std/RMS")
+  out_line("  decode-can <file.mf4> --dbc <bus:path.dbc>     Decode MDF4 CAN/CAN-FD frames")
+  out_line("  battery <file.mf4> [--dbc ...] [--profile p]   Battery KPIs and cycle segmentation")
+  out_line("  export-csv <file.mf4> -o <out.csv>             Export CSV (--resample-hz, --channel, --dbc)")
+  out_line("  export-json <file.mf4> -o <out.json>           Export JSON summary & cycles")
+  out_line("  export-mf4 <file.mf4> -o <out.mf4>             Export filtered MDF4 (--version 4.1|4.3 --codec none|deflate|zstd|lz4 --transpose)")
+  out_line("  export-parquet <file.mf4> -o <out.parquet>     Export Apache Parquet v2 (--codec none|zstd)")
+  out_line("  record --iface <can0|virtual> -o <out.mf4>     Record live CAN stream (--frames N --codec zstd)")
+  out_line("  gen-fixtures <dir>                             Generate synthetic MDF4.1/4.3 + CAN-FD + DBC fixtures")
+  out_line("  verify <file.mf4>                              Validate MDF4 structure, links, DZ decompression")
+end
+
+def is_cli_subcommand(cmd: String) -> Bool
+  cmd == "inspect" or cmd == "stats" or cmd == "decode-can" or cmd == "battery" or cmd == "export-csv" or cmd == "export-json" or cmd == "export-mf4" or cmd == "export-parquet" or cmd == "record" or cmd == "gen-fixtures" or cmd == "verify" or cmd == "help" or cmd == "--help" or cmd == "-h"
+end
+
+def cmd_inspect(path: String) -> I32
+  ores = mr.open_mdf(path)
+  match ores
+  when .err(e)
+    err_line("error: #{e}")
+    return 1
+  when .ok(mdf)
+    defer mdf.close()
+    cs = mdf.comp_stats
+    out_line("File: #{path}")
+    out_line("MDF Version: #{mdf.id_blk.version} (id='#{mdf.id_blk.id_file}', unfin=#{mdf.id_blk.is_unfinalized()})")
+    out_line("Size: #{mdf.fv.size} bytes (mmap=#{mdf.fv.is_mapped()})")
+    out_line("Groups: #{mdf.data_groups.len} DG, Channels: #{mdf.channel_count()}, Events: #{mdf.events.len}, History: #{mdf.file_history.len}, Attachments: #{mdf.attachments.len}")
+    out_line("Blocks: DT=#{cs.dt_blocks} DZ_deflate=#{cs.dz_deflate} DZ_tr_deflate=#{cs.dz_transpose_deflate} DZ_zstd=#{cs.dz_zstd} DZ_tr_zstd=#{cs.dz_transpose_zstd} DZ_lz4=#{cs.dz_lz4} DZ_tr_lz4=#{cs.dz_transpose_lz4} GD=#{cs.gd_blocks} (skipped=#{cs.gd_skipped}) ColCG=#{cs.col_oriented_groups}")
+    wi: Usize = 0
+    while wi < mdf.warnings.len
+      out_line("Warning: #{mdf.warnings[wi]}")
+      wi += 1
+    end
+    ei: Usize = 0
+    while ei < mdf.events.len
+      ev = mdf.events[ei]
+      out_line("  EV[#{ei}] t=#{fmt2(ev.time_s())}s #{ev.name} - #{ev.comment}")
+      ei += 1
+    end
+    ai: Usize = 0
+    while ai < mdf.attachments.len
+      att = mdf.attachments[ai]
+      out_line("  AT[#{ai}] #{att.filename} (#{att.mime_type}, orig=#{att.original_size}B, comp=#{att.is_compressed()})")
+      ai += 1
+    end
+    return 0
+  end
+end
+
+def cmd_verify(path: String) -> I32
+  ores = mr.open_mdf(path)
+  match ores
+  when .err(e)
+    err_line("VERIFY FAIL: #{e}")
+    return 1
+  when .ok(mdf)
+    defer mdf.close()
+    chans = mdf.list_all_channels()
+    checked: Usize = 0
+    errs: Usize = 0
+    i: Usize = 0
+    while i < chans.len
+      ch = chans[i]
+      if !ch.is_composite_member
+        sr = mdf.read_channel_series(ch)
+        match sr
+        when .ok(_)
+          checked += 1
+        when .err(e)
+          err_line("VERIFY ERROR channel '#{ch.name}': #{e}")
+          errs += 1
+        end
+      end
+      i += 1
+    end
+    if errs > 0
+      err_line("VERIFY FAILED: #{errs} errors across #{chans.len} channels")
+      return 1
+    end
+    out_line("VERIFY OK: #{path} (#{checked} channels decoded, #{mdf.warnings.len} warnings)")
+    return 0
+  end
+end
+
+def cmd_stats(args: Array[String]) -> I32
+  if args.len < 2
+    err_line("usage: stats <file.mf4> [--channel <pat>] [--dbc <bus:path.dbc>]")
+    return 1
+  end
+  path = args[1]
+  pat = parse_opt_value(args, "--channel", "")
+  dbc_spec = parse_opt_value(args, "--dbc", "")
+  ores = mr.open_mdf(path)
+  match ores
+  when .err(e)
+    err_line("error: #{e}")
+    return 1
+  when .ok(mdf)
+    defer mdf.close()
+    series = load_series_from_mdf(mdf, dbc_spec, pat)
+    out_line("Channel | Unit | N | Nulls | Min | Max | Mean | RMS")
+    i: Usize = 0
+    while i < series.len
+      s = series[i]
+      st = s.stats()
+      out_line("#{s.name} | #{s.unit} | #{st.count} | #{st.null_count} | #{fmt2(st.min_v)} | #{fmt2(st.max_v)} | #{fmt2(st.mean_v)} | #{fmt2(st.rms_v)}")
+      i += 1
+    end
+    return 0
+  end
+end
+
+def fmt_hex_u32(v: U32) -> String
+  if v == 0
+    return "0x0"
+  end
+  digits = "0123456789ABCDEF"
+  tmp = Array[U8].new()
+  x = v
+  while x > 0
+    tmp.push(digits[(x & 0xF).to_usize])
+    x = x >> 4
+  end
+  out = Array[U8].new()
+  out.push(48)
+  out.push(120)
+  i = tmp.len
+  while i > 0
+    i -= 1
+    out.push(tmp[i])
+  end
+  out.as_slice.to_string
+end
+
+def cmd_decode_can(args: Array[String]) -> I32
+  if args.len < 2
+    err_line("usage: decode-can <file.mf4> --dbc <bus:path.dbc> [--limit N]")
+    return 1
+  end
+  path = args[1]
+  dbc_spec = parse_opt_value(args, "--dbc", "")
+  limit_s = parse_opt_value(args, "--limit", "25")
+  limit = parse_simple_f64(limit_s, 25.0).to_usize
+  ores = mr.open_mdf(path)
+  match ores
+  when .err(e)
+    err_line("error: #{e}")
+    return 1
+  when .ok(mdf)
+    defer mdf.close()
+    dbs = parse_bus_dbc_spec(dbc_spec)
+    fres = bx.extract_all_can_frames(mdf)
+    match fres
+    when .err(e)
+      err_line("error: #{e}")
+      return 1
+    when .ok(frames)
+      out_line("Extracted #{frames.len} CAN/CAN-FD frames:")
+      n = frames.len
+      if limit > 0 and n > limit
+        n = limit
+      end
+      t0 = 0
+      if frames.len > 0
+        t0 = frames[0].timestamp_ns
+      end
+      i: Usize = 0
+      while i < n
+        fr = frames[i]
+        rel = (fr.timestamp_ns - t0).to_f64 / 1000000000.0
+        sum = ds.format_frame_summary(dbs, fr)
+        fd_tag = ""
+        if cant.can_frame_is_fd(fr)
+          fd_tag = "[FD]"
+        end
+        out_line("  #{fmt2(rel)}s bus=#{fr.bus} id=#{fmt_hex_u32(fr.can_id)} len=#{fr.len} #{fd_tag} #{sum}")
+        i += 1
+      end
+      return 0
+    end
+  end
+end
+
+def cmd_battery(args: Array[String]) -> I32
+  if args.len < 2
+    err_line("usage: battery <file.mf4> [--dbc ...] [--profile pack.toml]")
+    return 1
+  end
+  path = args[1]
+  dbc_spec = parse_opt_value(args, "--dbc", "")
+  prof_path = parse_opt_value(args, "--profile", "")
+  prof = pm.BatteryProfile.new()
+  if prof_path.len > 0
+    pres = pm.load_battery_profile_toml(prof_path)
+    match pres
+    when .ok(p)
+      prof = p
+    when .err(e)
+      err_line("warning: #{e}")
+    end
+  end
+  ores = mr.open_mdf(path)
+  match ores
+  when .err(e)
+    err_line("error: #{e}")
+    return 1
+  when .ok(mdf)
+    defer mdf.close()
+    series = load_series_from_mdf(mdf, dbc_spec, "")
+    map = pm.auto_discover_pack(series)
+    kpis = bm.compute_pack_kpis(series, map, prof)
+    cycles = cyc.segment_cycles(series, map, prof, 5.0)
+    out_line("Pack Channels: #{map.cell_voltage_indices.len} cells, #{map.cell_temp_indices.len} temps")
+    out_line("Duration: #{fmt2(kpis.duration_s)}s | Ah_chg=#{fmt2(kpis.ah_charge)} Ah_dis=#{fmt2(kpis.ah_discharge)} | CE=#{fmt2(kpis.coulombic_eff_pct)}%")
+    out_line("Wh_chg=#{fmt2(kpis.wh_charge)} Wh_dis=#{fmt2(kpis.wh_discharge)} | EE=#{fmt2(kpis.energy_eff_pct)}%")
+    out_line("Cell V: min=#{fmt2(kpis.v_cell_min)}V max=#{fmt2(kpis.v_cell_max)}V | MaxSpread=#{fmt2(kpis.max_spread_mv)}mV (weakest=Cell ##{kpis.weakest_cell_1based})")
+    out_line("Temps: max=#{fmt2(kpis.t_max_c)}C | MaxSpread=#{fmt2(kpis.max_t_spread_c)}C | PeakC=#{fmt2(kpis.peak_c_rate)}C | R_int=#{fmt2(kpis.r_int_mohm_est)}mOhm | Gaps=#{kpis.invalid_gaps_skipped}")
+    out_line("Cycles (#{cycles.len}):")
+    ci: Usize = 0
+    while ci < cycles.len
+      c = cycles[ci]
+      out_line("  ##{c.index} #{cyc.cycle_phase_name(c.phase)} [#{fmt2(c.t_start_s)}..#{fmt2(c.t_end_s)}s] dAh=#{fmt2(c.ah_delta)} dWh=#{fmt2(c.wh_delta)} peakC=#{fmt2(c.peak_c_rate)}")
+      ci += 1
+    end
+    return 0
+  end
+end
+
+def cmd_record(args: Array[String]) -> I32
+  iface = parse_opt_value(args, "--iface", "virtual")
+  out_path = parse_opt_value(args, "-o", "capture.mf4")
+  codec = parse_opt_value(args, "--codec", "zstd")
+  n_str = parse_opt_value(args, "--frames", "120")
+  want_frames = parse_simple_f64(n_str, 120.0).to_usize
+  ver: U16 = 430
+  if codec == "none" or codec == "deflate"
+    ver = 410
+  end
+  recorder = rec.CanMdfRecorder.new(out_path, mw.MdfWriteOptions.new(ver, codec, false, "Live capture by Shunt"))
+  if iface == "virtual"
+    vsrc = vr.VirtualBmsSource.new(0)
+    batch = Array[cant.CanFrame].new()
+    while recorder.total_enqueued.to_usize < want_frames
+      batch = Array[cant.CanFrame].new()
+      _ = vsrc.next_batch(batch, 4)
+      i: Usize = 0
+      while i < batch.len and recorder.total_enqueued.to_usize < want_frames
+        _ = recorder.push_frame(batch[i])
+        i += 1
+      end
+      _ = recorder.drain_ring()
+    end
+  else
+    sh = scan.SocketCanHandle.new(iface, 0)
+    ores = sh.open()
+    match ores
+    when .err(e)
+      err_line("error: #{e}")
+      return 1
+    when .ok(_)
+      defer sh.close()
+      while recorder.total_enqueued.to_usize < want_frames
+        batch = Array[cant.CanFrame].new()
+        got = sh.poll_batch(batch, 64)
+        if got == 0
+          tm.sleep_ms(5)
+        else
+          i: Usize = 0
+          while i < batch.len and recorder.total_enqueued.to_usize < want_frames
+            _ = recorder.push_frame(batch[i])
+            i += 1
+          end
+          _ = recorder.drain_ring()
+        end
+      end
+    end
+  end
+  wres = recorder.finish_and_write()
+  match wres
+  when .err(e)
+    err_line("error: #{e}")
+    return 1
+  when .ok(_)
+    out_line("Recorded #{recorder.total_flushed} frames (dropped=#{recorder.dropped_frames()}) -> #{out_path}")
+    return 0
+  end
+end
+
+def run_cli_args(args: Array[String]) -> I32
+  if args.len == 0
+    print_cli_help()
+    return 0
+  end
+  cmd = args[0]
+  if cmd == "help" or cmd == "--help" or cmd == "-h"
+    print_cli_help()
+    return 0
+  elsif cmd == "gen-fixtures"
+    dir = "build/fixtures"
+    if args.len >= 2
+      dir = args[1]
+    end
+    gr = gen.generate_all_fixtures(dir)
+    match gr
+    when .err(e)
+      err_line("error: #{e}")
+      return 1
+    when .ok(_)
+      out_line("Generated fixtures in #{dir}")
+      return 0
+    end
+  elsif cmd == "inspect"
+    if args.len < 2
+      err_line("usage: inspect <file.mf4>")
+      return 1
+    end
+    return cmd_inspect(args[1])
+  elsif cmd == "verify"
+    if args.len < 2
+      err_line("usage: verify <file.mf4>")
+      return 1
+    end
+    return cmd_verify(args[1])
+  elsif cmd == "stats"
+    return cmd_stats(args)
+  elsif cmd == "decode-can"
+    return cmd_decode_can(args)
+  elsif cmd == "battery"
+    return cmd_battery(args)
+  elsif cmd == "record"
+    return cmd_record(args)
+  elsif cmd == "export-csv" or cmd == "export-json" or cmd == "export-mf4" or cmd == "export-parquet"
+    if args.len < 2
+      err_line("usage: #{cmd} <file.mf4> -o <out>")
+      return 1
+    end
+    in_path = args[1]
+    out_path = parse_opt_value(args, "-o", "")
+    if out_path.len == 0
+      err_line("missing -o <output_path>")
+      return 1
+    end
+    pat = parse_opt_value(args, "--channel", "")
+    dbc_spec = parse_opt_value(args, "--dbc", "")
+    codec = parse_opt_value(args, "--codec", "zstd")
+    transpose = has_flag(args, "--transpose")
+    resample_hz = parse_simple_f64(parse_opt_value(args, "--resample-hz", "0"), 0.0)
+    ores = mr.open_mdf(in_path)
+    match ores
+    when .err(e)
+      err_line("error: #{e}")
+      return 1
+    when .ok(mdf)
+      defer mdf.close()
+      series = load_series_from_mdf(mdf, dbc_spec, pat)
+      if cmd == "export-csv"
+        wr = cj.export_csv(out_path, series, true, resample_hz)
+        match wr
+        when .err(e)
+          err_line("error: #{e}")
+          return 1
+        when .ok(_)
+          out_line("Exported CSV (#{series.len} channels) -> #{out_path}")
+          return 0
+        end
+      elsif cmd == "export-json"
+        map = pm.auto_discover_pack(series)
+        cycles = cyc.segment_cycles(series, map, pm.BatteryProfile.new(), 5.0)
+        wr = cj.export_json_summary(out_path, in_path, mdf.id_blk.version, series, cycles)
+        match wr
+        when .err(e)
+          err_line("error: #{e}")
+          return 1
+        when .ok(_)
+          out_line("Exported JSON -> #{out_path}")
+          return 0
+        end
+      elsif cmd == "export-mf4"
+        ver: U16 = 430
+        if parse_opt_value(args, "--version", "4.3") == "4.1"
+          ver = 410
+        end
+        wr = mw.export_series_to_mdf4(out_path, series, mw.MdfWriteOptions.new(ver, codec, transpose, "Filtered export by Shunt"))
+        match wr
+        when .err(e)
+          err_line("error: #{e}")
+          return 1
+        when .ok(_)
+          out_line("Exported MDF #{ver} (#{codec}) -> #{out_path}")
+          return 0
+        end
+      else
+        use_z = codec == "zstd"
+        wr = pq.export_parquet(out_path, series, use_z)
+        match wr
+        when .err(e)
+          err_line("error: #{e}")
+          return 1
+        when .ok(_)
+          out_line("Exported Parquet v2 (zstd=#{use_z}) -> #{out_path}")
+          return 0
+        end
+      end
+    end
+  end
+  err_line("unknown command: #{cmd}")
+  print_cli_help()
+  1
+end

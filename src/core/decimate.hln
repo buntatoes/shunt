@@ -1,0 +1,105 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Min-max bucket waveform decimator preserving spikes, glitches, and invalid gaps.
+
+import "std/math" as math
+
+struct PlotBucket
+  has_data: Bool
+  min_v: F64
+  max_v: F64
+  first_v: F64
+  last_v: F64
+  first_t: F64
+  last_t: F64
+end
+
+@[nogc]
+def plot_bucket_empty() -> PlotBucket
+  PlotBucket.new(false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+end
+
+# Binary search for first index where times[i] >= target.
+@[nogc]
+def lower_bound_f64(times: Slice[F64], target: F64) -> Usize
+  lo: Usize = 0
+  hi = times.len
+  while lo < hi
+    mid = lo + (hi - lo) / 2
+    if times[mid] < target
+      lo = mid + 1
+    else
+      hi = mid
+    end
+  end
+  lo
+end
+
+def decimate_minmax(
+    times_s: Slice[F64],
+    values: Slice[F64],
+    t_min: F64,
+    t_max: F64,
+    buckets_count: Usize
+  ) -> Array[PlotBucket]
+  out = Array[PlotBucket].new()
+  if buckets_count == 0 or times_s.len == 0 or values.len == 0 or t_max <= t_min
+    return out
+  end
+  n = times_s.len
+  if values.len < n
+    n = values.len
+  end
+  k: Usize = 0
+  while k < buckets_count
+    out.push(plot_bucket_empty())
+    k += 1
+  end
+  sl = out.as_slice
+  span = t_max - t_min
+  inv_span = buckets_count.to_f64 / span
+  start_i = lower_bound_f64(times_s.slice(0, n), t_min)
+  if start_i > 0
+    start_i -= 1
+  end
+  i = start_i
+  while i < n
+    t = times_s[i]
+    if t > t_max
+      if i > start_i
+        break
+      end
+    end
+    if t >= t_min and t <= t_max
+      v = values[i]
+      if math.is_finite_f64(v)
+        bi_f = (t - t_min) * inv_span
+        bi: I64 = bi_f.to_i64
+        if bi < 0
+          bi = 0
+        end
+        if bi >= buckets_count.to_i64
+          bi = buckets_count.to_i64 - 1
+        end
+        u = bi.to_usize
+        b = sl[u]
+        if !b.has_data
+          sl[u] = PlotBucket.new(true, v, v, v, v, t, t)
+        else
+          mn = b.min_v
+          mx = b.max_v
+          if v < mn
+            mn = v
+          end
+          if v > mx
+            mx = v
+          end
+          sl[u] = PlotBucket.new(true, mn, mx, b.first_v, v, b.first_t, t)
+        end
+      end
+    end
+    i += 1
+  end
+  out
+end

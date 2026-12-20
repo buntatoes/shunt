@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Bounded circular ring buffer for decoupling live capture producers from consumers.
+
+class RingBufferU8
+  buf: Array[U8]
+  cap: Usize
+  head: Usize
+  tail: Usize
+  len: Usize
+  dropped: U64
+
+  def initialize(capacity: Usize)
+    c = capacity
+    if c == 0
+      c = 1
+    end
+    @buf = Array[U8].new()
+    i: Usize = 0
+    while i < c
+      @buf.push(0)
+      i += 1
+    end
+    @cap = c
+    @head = 0
+    @tail = 0
+    @len = 0
+    @dropped = 0
+  end
+
+  def clear() -> Void
+    @head = 0
+    @tail = 0
+    @len = 0
+    @dropped = 0
+  end
+
+  def free_space() -> Usize
+    @cap - @len
+  end
+
+  def push_slice(src: Slice[U8]) -> Bool
+    if src.len > self.free_space()
+      @dropped += 1
+      return false
+    end
+    sl = @buf.as_slice
+    i: Usize = 0
+    while i < src.len
+      sl[@head] = src[i]
+      @head = (@head + 1) % @cap
+      i += 1
+    end
+    @len += src.len
+    true
+  end
+
+  def pop_slice(dst: Slice[U8]) -> Bool
+    if dst.len > @len
+      return false
+    end
+    sl = @buf.as_slice
+    i: Usize = 0
+    while i < dst.len
+      dst[i] = sl[@tail]
+      @tail = (@tail + 1) % @cap
+      i += 1
+    end
+    @len -= dst.len
+    true
+  end
+end

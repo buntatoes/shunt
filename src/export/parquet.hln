@@ -1,0 +1,313 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Pure-H Apache Parquet v2 writer (PAR1 framing, Thrift Compact metadata,
+# PLAIN DOUBLE columns with RLE definition levels, min/max/null stats,
+# and optional Zstandard page compression via hl_zip).
+
+import "std/result"
+import "std/math" as math
+import "hl_zip/src/zstd" as zstd
+import "os/platform" as plat
+import "core/binary" as bin
+import "core/signal" as sig
+import "export/thrift_compact" as tc
+
+# Parquet physical type & codec constants
+const pq_type_double: I32 = 5
+const pq_enc_plain: I32 = 0
+const pq_enc_rle: I32 = 3
+const pq_codec_uncompressed: I32 = 0
+const pq_codec_zstd: I32 = 6
+const pq_page_data: I32 = 0
+const pq_rep_optional: I32 = 1
+const pq_rep_required: I32 = 0
+
+struct ParquetColumnMeta
+  name: String
+  col_offset: I64
+  data_page_offset: I64
+  num_values: I64
+  total_uncompressed: I64
+  total_compressed: I64
+  null_count: I64
+  min_val: F64
+  max_val: F64
+  has_stats: Bool
+  codec: I32
+end
+
+# Writes a single-bit RLE/bit-packed hybrid definition-level stream (1 byte per run <= 127 or varint).
+def encode_def_levels_rle(defs: Slice[U8], out: Array[U8]) -> Void
+  runs = Array[U8].new()
+  i: Usize = 0
+  while i < defs.len
+    v = defs[i]
+    run_len: Usize = 1
+    while i + run_len < defs.len and defs[i + run_len] == v and run_len < 1000000
+      run_len += 1
+    end
+    # RLE header = run_len << 1 (LSB 0 selects RLE), encoded as ULEB128
+    hdr = (run_len.to_u64 << 1)
+    while (hdr & 0xFFFFFFFFFFFFFF80) != 0
+      runs.push(((hdr & 0x7F) | 0x80).to_u8)
+      hdr = hdr >> 7
+    end
+    runs.push((hdr & 0x7F).to_u8)
+    runs.push(v)
+    i += run_len
+  end
+  # Prefix with 4-byte LE byte length per Parquet DataPageV1 RLE spec
+  bin.push_u32_le(out, runs.len.to_u32)
+  k: Usize = 0
+  while k < runs.len
+    out.push(runs[k])
+    k += 1
+  end
+end
+
+def write_page_header(
+    out: Array[U8],
+    uncomp_size: I32,
+    comp_size: I32,
+    num_values: I32
+  ) -> Void
+  tw = tc.ThriftWriter.new()
+  tw.begin_struct()
+  tw.write_i32_field(1, pq_page_data)
+  tw.write_i32_field(2, uncomp_size)
+  tw.write_i32_field(3, comp_size)
+  tw.write_struct_field(5)
+  tw.write_i32_field(1, num_values)
+  tw.write_i32_field(2, pq_enc_plain)
+  tw.write_i32_field(3, pq_enc_rle)
+  tw.write_i32_field(4, pq_enc_rle)
+  tw.end_struct()
+  tw.end_struct()
+  i: Usize = 0
+  while i < tw.buf.len
+    out.push(tw.buf[i])
+    i += 1
+  end
+end
+
+def export_parquet(
+    path: String,
+    series_list: Array[sig.SignalSeries],
+    use_zstd: Bool = false
+  ) -> Result[Bool, String]
+  if series_list.len == 0
+    return Result[Bool, String].err("no channels to export to Parquet")
+  end
+  n_rows = series_list[0].len()
+  out = Array[U8].new()
+  # Leading PAR1 magic
+  bin.push_str_bytes(out, "PAR1")
+
+  codec_id = pq_codec_uncompressed
+  if use_zstd
+    codec_id = pq_codec_zstd
+  end
+
+  col_metas = Array[ParquetColumnMeta].new()
+  # Emit column 0: master time t_s (REQUIRED DOUBLE), then each signal (OPTIONAL DOUBLE)
+  total_cols = 1 + series_list.len
+  ci: Usize = 0
+  while ci < total_cols
+    col_name = "t_s"
+    is_opt = false
+    if ci > 0
+      col_name = series_list[ci - 1].name
+      is_opt = true
+    end
+    page_off = out.len.to_i64
+    raw_page = Array[U8].new()
+    mn = math.f64_pos_inf()
+    mx = 0.0 - math.f64_pos_inf()
+    nulls: I64 = 0
+    valid: I64 = 0
+
+    if is_opt
+      s = series_list[ci - 1]
+      defs = Array[U8].new()
+      vals_bytes = Array[U8].new()
+      r: Usize = 0
+      while r < n_rows
+        t = series_list[0].times_s[r]
+        inv = false
+        v = 0.0
+        if r < s.len() and s.times_s[r] == t
+          inv = r < s.invalid.len and s.invalid[r]
+          v = s.values[r]
+        else
+          v = s.value_at(t)
+        end
+        if inv or !math.is_finite_f64(v)
+          defs.push(0)
+          nulls += 1
+        else
+          defs.push(1)
+          bin.push_f64_le(vals_bytes, v)
+          if v < mn
+            mn = v
+          end
+          if v > mx
+            mx = v
+          end
+          valid += 1
+        end
+        r += 1
+      end
+      # Repetition level unused (max_rep=0); encode definition levels (max_def=1)
+      encode_def_levels_rle(defs.as_slice, raw_page)
+      k: Usize = 0
+      while k < vals_bytes.len
+        raw_page.push(vals_bytes[k])
+        k += 1
+      end
+    else
+      ref = series_list[0]
+      r: Usize = 0
+      while r < n_rows
+        v = ref.times_s[r]
+        bin.push_f64_le(raw_page, v)
+        if v < mn
+          mn = v
+        end
+        if v > mx
+          mx = v
+        end
+        valid += 1
+        r += 1
+      end
+    end
+
+    payload = raw_page
+    if use_zstd
+      zres = zstd.compress_frame(raw_page.as_slice, 3, false)
+      match zres
+      when .err(e)
+        return Result[Bool, String].err("Parquet Zstd failed: #{e}")
+      when .ok(zbuf)
+        defer zbuf.free_buf()
+        packed = Array[U8].new()
+        zi: Usize = 0
+        while zi < zbuf.len
+          packed.push(zbuf.data[zi])
+          zi += 1
+        end
+        payload = packed
+      end
+    end
+
+    hdr_start = out.len
+    write_page_header(out, raw_page.len.to_i32, payload.len.to_i32, n_rows.to_i32)
+    pi: Usize = 0
+    while pi < payload.len
+      out.push(payload[pi])
+      pi += 1
+    end
+    hdr_len = (out.len - hdr_start - payload.len).to_i64
+    col_metas.push(
+      ParquetColumnMeta.new(
+        col_name,
+        page_off,
+        page_off,
+        n_rows.to_i64,
+        raw_page.len.to_i64 + hdr_len,
+        payload.len.to_i64 + hdr_len,
+        nulls,
+        mn,
+        mx,
+        valid > 0,
+        codec_id
+      )
+    )
+    ci += 1
+  end
+
+  # Encode FileMetaData Thrift struct
+  meta_start = out.len
+  tw = tc.ThriftWriter.new()
+  tw.begin_struct()
+  # 1: version = 2
+  tw.write_i32_field(1, 2)
+  # 2: schema (root + leaf columns)
+  tw.write_list_header(2, tc.t_struct, 1 + col_metas.len)
+  tw.begin_struct()
+  tw.write_string_field(4, "shunt_table")
+  tw.write_i32_field(5, col_metas.len.to_i32)
+  tw.end_struct()
+  si: Usize = 0
+  while si < col_metas.len
+    cm = col_metas[si]
+    rep = pq_rep_optional
+    if si == 0
+      rep = pq_rep_required
+    end
+    tw.begin_struct()
+    tw.write_i32_field(1, pq_type_double)
+    tw.write_i32_field(3, rep)
+    tw.write_string_field(4, cm.name)
+    tw.end_struct()
+    si += 1
+  end
+  # 3: num_rows
+  tw.write_i64_field(3, n_rows.to_i64)
+  # 4: row_groups (single row group)
+  tw.write_list_header(4, tc.t_struct, 1)
+  tw.begin_struct()
+  tw.write_list_header(1, tc.t_struct, col_metas.len)
+  total_byte_size: I64 = 0
+  mi: Usize = 0
+  while mi < col_metas.len
+    cm = col_metas[mi]
+    total_byte_size += cm.total_uncompressed
+    tw.begin_struct()
+    tw.write_i64_field(2, cm.col_offset)
+    # 3: ColumnMetaData
+    tw.write_struct_field(3)
+    tw.write_i32_field(1, pq_type_double)
+    tw.write_list_header(2, tc.t_i32, 2)
+    tw.write_zigzag_i32(pq_enc_plain)
+    tw.write_zigzag_i32(pq_enc_rle)
+    tw.write_list_header(3, tc.t_binary, 1)
+    tw.write_string_raw(cm.name)
+    tw.write_i32_field(4, cm.codec)
+    tw.write_i64_field(5, cm.num_values)
+    tw.write_i64_field(6, cm.total_uncompressed)
+    tw.write_i64_field(7, cm.total_compressed)
+    tw.write_i64_field(9, cm.data_page_offset)
+    # 12: statistics (min_value / max_value / null_count)
+    tw.write_struct_field(12)
+    tw.write_i64_field(3, cm.null_count)
+    if cm.has_stats
+      max_b = Array[U8].new()
+      min_b = Array[U8].new()
+      bin.push_f64_le(max_b, cm.max_val)
+      bin.push_f64_le(min_b, cm.min_val)
+      tw.write_binary_field(5, max_b.as_slice)
+      tw.write_binary_field(6, min_b.as_slice)
+    end
+    tw.end_struct()
+    tw.end_struct()
+    tw.end_struct()
+    mi += 1
+  end
+  tw.write_i64_field(2, total_byte_size)
+  tw.write_i64_field(3, n_rows.to_i64)
+  tw.end_struct()
+  # 6: created_by
+  tw.write_string_field(6, "shunt 0.1.0")
+  tw.end_struct()
+
+  ti: Usize = 0
+  while ti < tw.buf.len
+    out.push(tw.buf[ti])
+    ti += 1
+  end
+  meta_len = (out.len - meta_start).to_u32
+  bin.push_u32_le(out, meta_len)
+  bin.push_str_bytes(out, "PAR1")
+  plat.write_file_atomic(path, out.as_slice)
+end

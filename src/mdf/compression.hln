@@ -1,0 +1,180 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# MDF4 / MDF4.3 DZBLOCK and attachment compression dispatcher.
+# Uses std/compress/flate (via core/zlib) for Deflate and hl_zip for Zstd/LZ4.
+
+import "std/result"
+import "hl_zip/src/lz4" as lz4
+import "hl_zip/src/zstd" as zstd
+import "core/binary" as bin
+import "core/zlib" as zl
+import "core/transpose" as tr
+import "mdf/types" as mt
+
+const mdf_default_max_dz_bytes: Usize = 268435456
+
+def copy_decoded_to_array(sl: Slice[U8], n: Usize) -> Array[U8]
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < n and i < sl.len
+    out.push(sl[i])
+    i += 1
+  end
+  out
+end
+
+def decompress_dz_payload(
+    compressed: Slice[U8],
+    zip_type: U8,
+    zip_param: U32,
+    orig_data_len: U64,
+    max_bytes: Usize = mdf_default_max_dz_bytes
+  ) -> Result[Array[U8], String]
+  if orig_data_len > max_bytes.to_u64
+    return Result[Array[U8], String].err("DZ block orig_data_len #{orig_data_len} exceeds safety limit #{max_bytes}")
+  end
+  want = orig_data_len.to_usize
+  cap = max_bytes
+  if want > 0 and want < cap
+    cap = want
+  end
+
+  if zip_type == mt.mdf_dz_deflate
+    return zl.decompress_max(compressed, max_bytes)
+  elsif zip_type == mt.mdf_dz_transpose_deflate
+    zres = zl.decompress_max(compressed, max_bytes)
+    match zres
+    when .err(e)
+      return Result[Array[U8], String].err(e)
+    when .ok(raw)
+      return tr.untranspose_bytes(raw.as_slice, zip_param.to_usize)
+    end
+  elsif zip_type == mt.mdf_dz_zstd or zip_type == mt.mdf_dz_transpose_zstd
+    if compressed.len < 4 or bin.get_u32_le(compressed, 0) != 0xFD2FB528
+      return Result[Array[U8], String].err("invalid Zstd frame magic in DZ block (type=#{zip_type})")
+    end
+    zres = zstd.decompress_frame(compressed)
+    match zres
+    when .err(e)
+      return Result[Array[U8], String].err("Zstd decompress failed: #{e}")
+    when .ok(buf)
+      defer buf.free_buf()
+      if buf.len > max_bytes
+        return Result[Array[U8], String].err("Zstd output exceeds safety limit")
+      end
+      arr = copy_decoded_to_array(buf.data, buf.len)
+      if zip_type == mt.mdf_dz_transpose_zstd
+        return tr.untranspose_bytes(arr.as_slice, zip_param.to_usize)
+      end
+      return Result[Array[U8], String].ok(arr)
+    end
+  elsif zip_type == mt.mdf_dz_lz4 or zip_type == mt.mdf_dz_transpose_lz4
+    # Accept either LZ4 frame format (magic 0x184D2204) or raw LZ4 block bounded by orig_data_len.
+    arr = Array[U8].new()
+    if compressed.len >= 4 and bin.get_u32_le(compressed, 0) == 0x184D2204
+      lres = lz4.decompress_frame(compressed)
+      match lres
+      when .err(e)
+        return Result[Array[U8], String].err("LZ4 frame decompress failed: #{e}")
+      when .ok(buf)
+        defer buf.free_buf()
+        if buf.len > max_bytes
+          return Result[Array[U8], String].err("LZ4 output exceeds safety limit")
+        end
+        arr = copy_decoded_to_array(buf.data, buf.len)
+      end
+    else
+      target_cap = cap
+      if target_cap == 0
+        target_cap = max_bytes
+      end
+      lres = lz4.decompress_block_slice(compressed, target_cap)
+      match lres
+      when .err(e)
+        return Result[Array[U8], String].err("LZ4 block decompress failed: #{e}")
+      when .ok(buf)
+        defer buf.free_buf()
+        arr = copy_decoded_to_array(buf.data, buf.len)
+      end
+    end
+    if zip_type == mt.mdf_dz_transpose_lz4
+      return tr.untranspose_bytes(arr.as_slice, zip_param.to_usize)
+    end
+    return Result[Array[U8], String].ok(arr)
+  elsif zip_type == mt.mdf_dz_custom
+    return Result[Array[U8], String].err("unsupported custom DZ compression algorithm (254)")
+  end
+  Result[Array[U8], String].err("unsupported DZ zip_type #{zip_type}")
+end
+
+def compress_dz_payload(raw: Slice[U8], zip_type: U8, zip_param: U32) -> Result[Array[U8], String]
+  work = raw
+  transposed = Array[U8].new()
+  if zip_type == mt.mdf_dz_transpose_deflate or zip_type == mt.mdf_dz_transpose_zstd or zip_type == mt.mdf_dz_transpose_lz4
+    tres = tr.transpose_bytes(raw, zip_param.to_usize)
+    match tres
+    when .err(e)
+      return Result[Array[U8], String].err(e)
+    when .ok(tarr)
+      transposed = tarr
+      work = transposed.as_slice
+    end
+  end
+
+  if zip_type == mt.mdf_dz_deflate or zip_type == mt.mdf_dz_transpose_deflate
+    return Result[Array[U8], String].ok(zl.compress(work))
+  elsif zip_type == mt.mdf_dz_zstd or zip_type == mt.mdf_dz_transpose_zstd
+    zres = zstd.compress_frame(work, 3, true)
+    match zres
+    when .err(e)
+      return Result[Array[U8], String].err("Zstd compress failed: #{e}")
+    when .ok(buf)
+      defer buf.free_buf()
+      return Result[Array[U8], String].ok(copy_decoded_to_array(buf.data, buf.len))
+    end
+  elsif zip_type == mt.mdf_dz_lz4 or zip_type == mt.mdf_dz_transpose_lz4
+    lres = lz4.compress_frame(work, 1, true)
+    match lres
+    when .err(e)
+      return Result[Array[U8], String].err("LZ4 compress failed: #{e}")
+    when .ok(buf)
+      defer buf.free_buf()
+      return Result[Array[U8], String].ok(copy_decoded_to_array(buf.data, buf.len))
+    end
+  end
+  Result[Array[U8], String].err("unsupported DZ compression zip_type #{zip_type}")
+end
+
+def decompress_attachment_payload(raw: Slice[U8], mime_type: String, max_bytes: Usize = mdf_default_max_dz_bytes) -> Result[Array[U8], String]
+  if raw.len >= 4 and bin.get_u32_le(raw, 0) == 0xFD2FB528
+    zres = zstd.decompress_frame(raw)
+    match zres
+    when .err(e)
+      return Result[Array[U8], String].err(e)
+    when .ok(buf)
+      defer buf.free_buf()
+      if buf.len > max_bytes
+        return Result[Array[U8], String].err("attachment Zstd output exceeds limit")
+      end
+      return Result[Array[U8], String].ok(copy_decoded_to_array(buf.data, buf.len))
+    end
+  elsif raw.len >= 4 and bin.get_u32_le(raw, 0) == 0x184D2204
+    lres = lz4.decompress_frame(raw)
+    match lres
+    when .err(e)
+      return Result[Array[U8], String].err(e)
+    when .ok(buf)
+      defer buf.free_buf()
+      if buf.len > max_bytes
+        return Result[Array[U8], String].err("attachment LZ4 output exceeds limit")
+      end
+      return Result[Array[U8], String].ok(copy_decoded_to_array(buf.data, buf.len))
+    end
+  end
+  # Fallback: standard zlib (RFC 1950)
+  if mime_type == "application/zstd" or mime_type == "application/lz4"
+    return Result[Array[U8], String].err("attachment declared #{mime_type} but magic header did not match")
+  end
+  zl.decompress_max(raw, max_bytes)
+end

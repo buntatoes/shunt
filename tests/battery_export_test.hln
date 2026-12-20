@@ -1,0 +1,132 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for battery-lab analytics (auto-discovery, V/T spread, Ah/Wh, cycles, R_int)
+# and CSV / JSON / MDF4 / Apache Parquet v2 exporters.
+
+import "std/test" as t
+import "std/fs" as fs
+import "std/math" as math
+import "os/platform" as plat
+import "core/binary" as bin
+import "core/signal" as sig
+import "mdf/reader" as mr
+import "mdf/writer" as mw
+import "battery/pack_map" as pm
+import "battery/metrics" as bm
+import "battery/cycles" as cyc
+import "export/csv_json" as cj
+import "export/parquet" as pq
+import "fixtures/generator" as gen
+
+def load_all_data_series(mdf: mr.MdfFile) -> Array[sig.SignalSeries]
+  out = Array[sig.SignalSeries].new()
+  chans = mdf.list_all_channels()
+  i: Usize = 0
+  while i < chans.len
+    ch = chans[i]
+    if !ch.is_master() and !ch.is_composite_member
+      sr = mdf.read_channel_series(ch)
+      match sr
+      when .ok(s)
+        out.push(s)
+      when .err(_)
+      end
+    end
+    i += 1
+  end
+  out
+end
+
+def test_battery_analytics_and_cycle_segmentation() -> Void
+  dir = plat.join_path(fs.temp_dir(), "shunt_bat_t1")
+  gres = gen.generate_all_fixtures(dir)
+  match gres
+  when .err(e)
+    t.fail("fixture gen failed: #{e}")
+    return
+  when .ok(_)
+  end
+  defer fs.remove_all(dir)
+
+  mres = mr.open_mdf(plat.join_path(dir, "bms_pack_v41.mf4"))
+  match mres
+  when .err(e)
+    t.fail("open bms_pack_v41 failed: #{e}")
+    return
+  when .ok(mdf)
+    defer mdf.close()
+    series = load_all_data_series(mdf)
+    map = pm.auto_discover_pack(series)
+    t.assert_eq_u64(map.cell_voltage_indices.len.to_u64, 96, "discovered 96 cell voltages")
+    t.assert_eq_u64(map.cell_temp_indices.len.to_u64, 16, "discovered 16 temps")
+    t.assert(map.pack_v_idx >= 0, "Pack_V discovered")
+    t.assert(map.pack_i_idx >= 0, "Pack_I discovered")
+    t.assert(map.soc_idx >= 0, "SoC discovered")
+
+    prof = pm.BatteryProfile.new()
+    kpis = bm.compute_pack_kpis(series, map, prof)
+    t.assert(kpis.ah_charge > 2.0 and kpis.ah_charge < 5.0, "charge Ah in expected range")
+    t.assert(kpis.ah_discharge > 2.0 and kpis.ah_discharge < 5.0, "discharge Ah in expected range")
+    t.assert(kpis.max_spread_mv > 100.0, "weak cell spread detected (>100mV under pulse)")
+    t.assert_eq_i64(kpis.weakest_cell_1based.to_i64, 42, "weakest cell is Cell #42")
+    t.assert(kpis.invalid_gaps_skipped >= 1, "invalidation gap skipped in integration")
+
+    snap = bm.snapshot_at_time(series, map, prof, 380.0)
+    t.assert_eq_i64(snap.weak_cell_idx.to_i64, 41, "snapshot weak cell 0-based index 41")
+    t.assert_eq_i64(snap.hot_probe_idx.to_i64, 6, "snapshot hottest probe index 6")
+
+    cycles = cyc.segment_cycles(series, map, prof, 5.0)
+    t.assert(cycles.len >= 4, "segmented >= 4 charge/cv/rest/discharge cycles")
+
+    # Exercise CSV, JSON, MDF4 (Zstd+Transpose), and Parquet v2 (uncompressed + Zstd) exporters
+    subset = [series[map.pack_v_idx.to_usize], series[map.pack_i_idx.to_usize], series[map.soc_idx.to_usize]]
+    csv_path = plat.join_path(dir, "out.csv")
+    json_path = plat.join_path(dir, "out.json")
+    mdf_path = plat.join_path(dir, "out_zstd.mf4")
+    pq_raw_path = plat.join_path(dir, "out_raw.parquet")
+    pq_zstd_path = plat.join_path(dir, "out_zstd.parquet")
+
+    t.assert(match cj.export_csv(csv_path, subset, true, 0.0) when .ok(_) true when .err(_) false end, "csv export ok")
+    t.assert(match cj.export_json_summary(json_path, "bms_pack_v41.mf4", 410, subset, cycles) when .ok(_) true when .err(_) false end, "json export ok")
+    t.assert(match mw.export_series_to_mdf4(mdf_path, subset, mw.MdfWriteOptions.new(430, "zstd", true, "filtered")) when .ok(_) true when .err(_) false end, "filtered mdf4 zstd export ok")
+    t.assert(match pq.export_parquet(pq_raw_path, subset, false) when .ok(_) true when .err(_) false end, "parquet uncompressed ok")
+    t.assert(match pq.export_parquet(pq_zstd_path, subset, true) when .ok(_) true when .err(_) false end, "parquet zstd ok")
+
+    # Verify Parquet PAR1 leading & trailing magic bytes and non-zero footer length
+    pr = fs.read_bytes(pq_raw_path)
+    match pr
+    when .ok(pb)
+      t.assert(pb.len > 32, "parquet file non-empty")
+      sl = pb.as_slice
+      t.assert_eq_str(sl.slice(0, 4).to_string, "PAR1", "leading PAR1")
+      t.assert_eq_str(sl.slice(sl.len - 4, sl.len).to_string, "PAR1", "trailing PAR1")
+      flen = bin.get_u32_le(sl, sl.len - 8)
+      t.assert(flen > 20 and flen.to_usize < sl.len - 12, "valid parquet footer len")
+    when .err(e)
+      t.fail("read parquet failed: #{e}")
+    end
+
+    # Verify filtered MDF4 round-trip
+    r2 = mr.open_mdf(mdf_path)
+    match r2
+    when .ok(m2)
+      defer m2.close()
+      t.assert_eq_u64(m2.id_blk.version.to_u64, 430, "reopened MDF 4.30")
+      pvc = m2.find_channel_by_name("Pack_V")
+      t.assert(pvc != nil, "reopened Pack_V present")
+      if pvc != nil
+        sr2 = m2.read_channel_series(pvc)
+        match sr2
+        when .ok(s2)
+          t.assert_eq_u64(s2.len().to_u64, 600, "reopened Pack_V len 600")
+          t.assert(math.abs_f64(s2.values[50] - subset[0].values[50]) < 0.0001, "reopened Pack_V matches")
+        when .err(e)
+          t.fail("read reopened Pack_V failed: #{e}")
+        end
+      end
+    when .err(e)
+      t.fail("reopen filtered MDF4 failed: #{e}")
+    end
+  end
+end

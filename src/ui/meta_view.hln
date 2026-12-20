@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# MDF4 / MDF4.3 metadata, block statistics, events, history, attachments, and XML inspector tab.
+
+import "hlgui/src/ui" as ui
+import "os/platform" as plat
+import "ui/theme" as th
+import "ui/state" as st_mod
+
+def draw_meta_tab(u: ui.Ui, app: st_mod.AppState, height: I32) -> Void
+  _ = height
+  mdf_opt = app.mdf_file
+  if mdf_opt == nil
+    u.muted_label("No MDF4 file loaded.")
+    return
+  end
+  mdf = mdf_opt
+  cs = mdf.comp_stats
+  u.heading("File Summary")
+  u.kv_row("Path", app.mdf_path, u.theme.text)
+  u.kv_row("MDF Version", "#{mdf.id_blk.version}  (id='#{mdf.id_blk.id_file}', unfinalized=#{mdf.id_blk.is_unfinalized()}, mmap=#{mdf.fv.is_mapped()})", u.theme.accent)
+  u.kv_row("Size / Structure", "#{mdf.fv.size} bytes  |  #{mdf.data_groups.len} DG  |  #{mdf.channel_count()} channels  |  #{mdf.events.len} EV  |  #{mdf.attachments.len} AT", u.theme.text)
+  u.kv_row("Compression Blocks", "DT=#{cs.dt_blocks}  DZ_def=#{cs.dz_deflate}/tr=#{cs.dz_transpose_deflate}  DZ_zstd=#{cs.dz_zstd}/tr=#{cs.dz_transpose_zstd}  DZ_lz4=#{cs.dz_lz4}/tr=#{cs.dz_transpose_lz4}  GD=#{cs.gd_blocks}(skip=#{cs.gd_skipped})  ColCG=#{cs.col_oriented_groups}", u.theme.success)
+  u.separator()
+
+  # Events table
+  u.heading("Events (#{mdf.events.len}) & History (#{mdf.file_history.len})")
+  ecols = Array[ui.TableColumn].new()
+  ecols.push(ui.TableColumn.new("Time (s)", 85, false))
+  ecols.push(ui.TableColumn.new("Name", 180, false))
+  ecols.push(ui.TableColumn.new("Comment", 0, false))
+  erows = Array[Array[String]].new()
+  ei: Usize = 0
+  while ei < mdf.events.len
+    ev = mdf.events[ei]
+    r = Array[String].new()
+    r.push(th.fmt_f64(ev.time_s(), 2))
+    r.push(ev.name)
+    r.push(ev.comment)
+    erows.push(r)
+    ei += 1
+  end
+  _ = u.table("ev_table", ecols, erows, -1, 146)
+
+  # Attachments with Extract action
+  u.heading("Attachments (#{mdf.attachments.len})")
+  ai: Usize = 0
+  while ai < mdf.attachments.len
+    att = mdf.attachments[ai]
+    u.hstack(28, 8) do |row|
+      row.label("#{att.filename}  [#{att.mime_type}]  orig=#{att.original_size}B  comp=#{att.is_compressed()}")
+      if row.button("Extract")
+        ares = mdf.extract_attachment(att)
+        match ares
+        when .ok(bytes)
+          out_p = att.filename
+          wres = plat.write_file_atomic(out_p, bytes.as_slice)
+          match wres
+          when .ok(_)
+            app.show_toast("Extracted attachment -> #{out_p} (#{bytes.len} B)", false)
+          when .err(e)
+            app.show_toast("Extract write failed: #{e}", true)
+          end
+        when .err(e)
+          app.show_toast("Extract failed: #{e}", true)
+        end
+      end
+    end
+    ai += 1
+  end
+
+  u.heading("Header MD XML")
+  xml_view = mdf.header.raw_xml
+  if xml_view.len == 0
+    xml_view = mdf.header.comment
+  end
+  if xml_view.len == 0
+    xml_view = "(no HDcomment XML present)"
+  end
+  _ = u.multiline_text_input("hd_xml_view", xml_view, 108, true)
+end

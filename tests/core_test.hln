@@ -1,0 +1,266 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for OS FileView and core binary/zlib/transpose/cache/decimate/ring/signal helpers.
+
+import "std/test" as t
+import "std/fs" as fs
+import "std/math" as math
+import "std/hash/crc32" as crc32
+import "std/hash/adler32" as adler32
+import "os/platform" as plat
+import "core/binary" as bin
+import "core/zlib" as zl
+import "core/transpose" as tr
+import "core/cache" as cache
+import "core/decimate" as dec
+import "core/ring" as ring
+import "core/signal" as sig
+
+def test_binary_endian_and_f16() -> Void
+  buf = Array[U8].new()
+  bin.push_u16_le(buf, 0x1234)
+  bin.push_u32_le(buf, 0x89ABCDEF)
+  bin.push_u64_le(buf, 0x0102030405060708)
+  bin.push_f32_le(buf, 3.5.to_f32)
+  bin.push_f64_le(buf, -12.25)
+  sl = buf.as_slice
+  t.assert_eq_u64(bin.get_u16_le(sl, 0).to_u64, 0x1234, "u16 le")
+  t.assert_eq_u64(bin.get_u32_le(sl, 2).to_u64, 0x89ABCDEF, "u32 le")
+  t.assert_eq_u64(bin.get_u64_le(sl, 6), 0x0102030405060708, "u64 le")
+  t.assert(math.abs_f64(bin.get_f32_le(sl, 14).to_f64 - 3.5) < 0.000001, "f32 le")
+  t.assert(math.abs_f64(bin.get_f64_le(sl, 18) - (-12.25)) < 0.000000001, "f64 le")
+  # IEEE binary16: 0x3C00 = 1.0, 0xC000 = -2.0, 0x3800 = 0.5
+  t.assert(math.abs_f64(bin.f16_to_f64(0x3C00) - 1.0) < 0.000000001, "f16 1.0")
+  t.assert(math.abs_f64(bin.f16_to_f64(0xC000) - (-2.0)) < 0.000000001, "f16 -2.0")
+  t.assert(math.abs_f64(bin.f16_to_f64(0x3800) - 0.5) < 0.000000001, "f16 0.5")
+end
+
+def test_bitfields_intel_and_motorola() -> Void
+  raw = Array[U8].new()
+  i: Usize = 0
+  while i < 16
+    raw.push(0)
+    i += 1
+  end
+  sl = raw.as_slice
+  bin.pack_bits_intel(sl, 5, 13, 0x1A55)
+  got_i = bin.extract_bits_intel(sl, 5, 13)
+  t.assert_eq_u64(got_i, 0x1A55, "intel cross-byte 13-bit")
+
+  # Signed 12-bit negative (-123 -> 0xF85)
+  neg_raw: U64 = bitcast[U64]((-123).to_i64) & 0xFFF
+  bin.pack_bits_intel(sl, 24, 12, neg_raw)
+  s_val = bin.sign_extend_u64(bin.extract_bits_intel(sl, 24, 12), 12)
+  t.assert_eq_i64(s_val, -123, "intel signed 12-bit")
+
+  # Motorola sawtooth: 12-bit starting at bit 7 (byte 0 bits 7..0, byte 1 bits 7..4)
+  m_buf = Array[U8].new()
+  k: Usize = 0
+  while k < 8
+    m_buf.push(0)
+    k += 1
+  end
+  msl = m_buf.as_slice
+  bin.pack_bits_motorola(msl, 7, 12, 0xABC)
+  t.assert_eq_u64(msl[0].to_u64, 0xAB, "motorola byte0")
+  t.assert_eq_u64(msl[1].to_u64, 0xC0, "motorola byte1")
+  t.assert_eq_u64(bin.extract_bits_motorola(msl, 7, 12), 0xABC, "motorola extract 12-bit")
+
+  # Motorola crossing inside byte: start_bit 3 (byte 0 bits 3..0, byte 1 bits 7..0)
+  bin.pack_bits_motorola(msl, 19, 12, 0x5D3)
+  t.assert_eq_u64(bin.extract_bits_motorola(msl, 19, 12), 0x5D3, "motorola extract unaligned")
+end
+
+def test_checksums_and_zlib_roundtrip() -> Void
+  sample = "123456789"
+  t.assert_eq_u64(crc32.checksum(sample.slice(0, sample.len)).to_u64, 0xCBF43926, "crc32 vector")
+  wiki = "Wikipedia"
+  t.assert_eq_u64(adler32.checksum(wiki.slice(0, wiki.len)).to_u64, 0x11E60398, "adler32 vector")
+
+  payload = "ASAM MDF4 zlib payload repeated repeated repeated 0123456789 0123456789"
+  z = zl.compress(payload.slice(0, payload.len))
+  res = zl.decompress_max(z.as_slice, 4096)
+  match res
+  when .ok(dec_buf)
+    t.assert_eq_str(dec_buf.as_slice.to_string, payload, "zlib payload match")
+  when .err(e)
+    t.fail("zlib roundtrip failed: #{e}")
+  end
+
+  # Verify max_bytes bomb protection rejects oversized expansion
+  bomb_res = zl.decompress_max(z.as_slice, 8)
+  match bomb_res
+  when .ok(_)
+    t.fail("zlib max_bytes should reject oversized output")
+  when .err(_)
+    t.assert(true, "zlib max_bytes enforced")
+  end
+
+  # Corrupt trailer checksum must fail
+  bad = z
+  bad[bad.len - 1] = bad[bad.len - 1] ^ 0xFF
+  bad_res = zl.decompress_max(bad.as_slice, 4096)
+  match bad_res
+  when .ok(_)
+    t.fail("zlib bad adler32 should fail")
+  when .err(_)
+    t.assert(true, "zlib bad adler32 rejected")
+  end
+end
+
+def test_transpose_with_remainder() -> Void
+  src = Array[U8].new()
+  # 3 rows * 4 cols + 2 trailing remainder bytes = 14 bytes
+  i: Usize = 0
+  while i < 14
+    src.push((i + 1).to_u8)
+    i += 1
+  end
+  tr_res = tr.transpose_bytes(src.as_slice, 4)
+  match tr_res
+  when .ok(tbuf)
+    # Column 0 = [1, 5, 9], col 1 = [2, 6, 10], ..., tail = [13, 14]
+    t.assert_eq_u64(tbuf[0].to_u64, 1, "tr[0]")
+    t.assert_eq_u64(tbuf[1].to_u64, 5, "tr[1]")
+    t.assert_eq_u64(tbuf[2].to_u64, 9, "tr[2]")
+    t.assert_eq_u64(tbuf[12].to_u64, 13, "tail[0]")
+    t.assert_eq_u64(tbuf[13].to_u64, 14, "tail[1]")
+    inv_res = tr.untranspose_bytes(tbuf.as_slice, 4)
+    match inv_res
+    when .ok(inv)
+      t.assert_eq_u64(inv.len.to_u64, src.len.to_u64, "roundtrip len")
+      k: Usize = 0
+      while k < src.len
+        t.assert_eq_u64(inv[k].to_u64, src[k].to_u64, "roundtrip byte")
+        k += 1
+      end
+    when .err(e)
+      t.fail("untranspose failed: #{e}")
+    end
+  when .err(e)
+    t.fail("transpose failed: #{e}")
+  end
+end
+
+def test_lru_cache_eviction() -> Void
+  c = cache.BlockCache.new(10)
+  a = Array[U8].new()
+  b = Array[U8].new()
+  d = Array[U8].new()
+  i: Usize = 0
+  while i < 4
+    a.push(1)
+    b.push(2)
+    d.push(3)
+    i += 1
+  end
+  c.put(100, a)
+  c.put(200, b)
+  # Touch 100 so 200 becomes LRU
+  t.assert(c.get(100) != nil, "cache hit 100")
+  c.put(300, d)
+  t.assert(c.get(100) != nil, "100 retained")
+  t.assert(c.get(200) == nil, "200 evicted")
+  t.assert(c.get(300) != nil, "300 retained")
+end
+
+def test_decimate_preserves_spike() -> Void
+  ts = Array[F64].new()
+  vs = Array[F64].new()
+  i: Usize = 0
+  while i < 1000
+    ts.push(i.to_f64 * 0.01)
+    if i == 500
+      vs.push(99.5)
+    elsif i == 501
+      vs.push(-42.0)
+    else
+      vs.push(3.7)
+    end
+    i += 1
+  end
+  buckets = dec.decimate_minmax(ts.as_slice, vs.as_slice, 0.0, 10.0, 20)
+  t.assert_eq_u64(buckets.len.to_u64, 20, "bucket count")
+  t.assert(buckets[10].has_data, "spike bucket has data")
+  t.assert(math.abs_f64(buckets[10].max_v - 99.5) < 0.000001, "max spike preserved")
+  t.assert(math.abs_f64(buckets[10].min_v - (-42.0)) < 0.000001, "min spike preserved")
+end
+
+def test_ring_buffer_and_file_view() -> Void
+  rb = ring.RingBufferU8.new(8)
+  s1 = "abcd"
+  s2 = "efgh"
+  s3 = "x"
+  p1 = s1.slice(0, s1.len)
+  p2 = s2.slice(0, s2.len)
+  p3 = s3.slice(0, s3.len)
+  t.assert(rb.push_slice(p1), "push 1")
+  t.assert(rb.push_slice(p2), "push 2")
+  t.assert(!rb.push_slice(p3), "full rejected")
+  t.assert_eq_u64(rb.dropped, 1, "dropped incremented")
+  out = Heap.alloc_slice[U8](4)
+  defer Heap.free_slice(out)
+  t.assert(rb.pop_slice(out), "pop 1")
+  t.assert_eq_str(out.to_string, "abcd", "pop 1 content")
+  t.assert(rb.push_slice(p3), "push after pop")
+
+  tmp = plat.join_path(fs.temp_dir(), "shunt_fv_test.bin")
+  raw_str = "HelloMDF4View!"
+  data = raw_str.slice(0, raw_str.len)
+  wres = plat.write_file_atomic(tmp, data)
+  match wres
+  when .ok(_)
+    t.assert(true, "atomic write ok")
+  when .err(e)
+    t.fail("atomic write failed: #{e}")
+  end
+  defer fs.remove(tmp)
+
+  fres = plat.open_file_view(tmp, true)
+  match fres
+  when .ok(fv)
+    defer fv.close()
+    t.assert_eq_u64(fv.size, 14, "fv size")
+    r = fv.read_range(5, 4)
+    match r
+    when .ok(bytes)
+      t.assert_eq_str(bytes.as_slice.to_string, "MDF4", "read_range content")
+    when .err(e)
+      t.fail("read_range failed: #{e}")
+    end
+  when .err(e)
+    t.fail("open_file_view mmap failed: #{e}")
+  end
+
+  fres2 = plat.open_file_view(tmp, false)
+  match fres2
+  when .ok(fv2)
+    defer fv2.close()
+    r2 = fv2.read_range(9, 5)
+    match r2
+    when .ok(bytes2)
+      t.assert_eq_str(bytes2.as_slice.to_string, "View!", "pread content")
+    when .err(e)
+      t.fail("pread range failed: #{e}")
+    end
+  when .err(e)
+    t.fail("open_file_view pread failed: #{e}")
+  end
+end
+
+def test_signal_series_stats_and_interp() -> Void
+  s = sig.SignalSeries.new("Cell_001", "V")
+  s.push(0.0, 3.6, false)
+  s.push(1.0, 3.8, false)
+  s.push(2.0, 0.0, true)
+  s.push(3.0, 4.0, false)
+  st = s.stats()
+  t.assert_eq_u64(st.count.to_u64, 4, "count")
+  t.assert_eq_u64(st.valid_count.to_u64, 3, "valid_count")
+  t.assert_eq_u64(st.null_count.to_u64, 1, "null_count")
+  t.assert(math.abs_f64(st.min_v - 3.6) < 0.000000001, "min")
+  t.assert(math.abs_f64(st.max_v - 4.0) < 0.000000001, "max")
+  t.assert(math.abs_f64(st.mean_v - 3.8) < 0.000000001, "mean")
+  t.assert(math.abs_f64(s.value_at(0.5) - 3.7) < 0.000000001, "interp 0.5")
+end

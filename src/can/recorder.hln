@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Bounded ring-buffer CAN frame recorder flushing captured traffic to ASAM MDF4/MDF4.3.
+
+import "std/result"
+import "core/binary" as bin
+import "core/ring" as ring
+import "mdf/writer" as mw
+import "can/types" as cant
+
+const rec_frame_wire_size: Usize = 84
+
+def serialize_frame(fr: cant.CanFrame, dst: Slice[U8]) -> Void
+  # 8B timestamp + 4B can_id + 2B bus + 1B dlc + 1B len + 1B flags + 3B pad + 64B data = 84B
+  tmp = Array[U8].new()
+  bin.push_u64_le(tmp, bitcast[U64](fr.timestamp_ns))
+  bin.push_u32_le(tmp, fr.can_id)
+  bin.push_u16_le(tmp, fr.bus)
+  tmp.push(fr.dlc)
+  tmp.push(fr.len)
+  tmp.push(fr.flags)
+  tmp.push(0)
+  tmp.push(0)
+  tmp.push(0)
+  k: Usize = 0
+  while k < 64
+    tmp.push(fr.data[k])
+    k += 1
+  end
+  i: Usize = 0
+  while i < rec_frame_wire_size
+    dst[i] = tmp[i]
+    i += 1
+  end
+end
+
+def deserialize_frame(src: Slice[U8]) -> cant.CanFrame
+  fr = cant.can_frame_empty()
+  fr.timestamp_ns = bitcast[I64](bin.get_u64_le(src, 0))
+  fr.can_id = bin.get_u32_le(src, 8)
+  fr.bus = bin.get_u16_le(src, 12)
+  fr.dlc = src[14]
+  fr.len = src[15]
+  fr.flags = src[16]
+  k: Usize = 0
+  while k < 64
+    fr.data[k] = src[20 + k]
+    k += 1
+  end
+  fr
+end
+
+class CanMdfRecorder
+  rb: ring.RingBufferU8
+  captured: Array[cant.CanFrame]
+  output_path: String
+  opts: mw.MdfWriteOptions
+  total_enqueued: U64
+  total_flushed: U64
+
+  def initialize(output_path: String, opts: mw.MdfWriteOptions, ring_slots: Usize = 4096)
+    @rb = ring.RingBufferU8.new(ring_slots * rec_frame_wire_size)
+    @captured = Array[cant.CanFrame].new()
+    @output_path = output_path
+    @opts = opts
+    @total_enqueued = 0
+    @total_flushed = 0
+  end
+
+  def push_frame(fr: cant.CanFrame) -> Bool
+    slot = Heap.alloc_slice[U8](rec_frame_wire_size)
+    defer Heap.free_slice(slot)
+    serialize_frame(fr, slot)
+    ok = @rb.push_slice(slot)
+    if ok
+      @total_enqueued += 1
+    end
+    ok
+  end
+
+  def drain_ring() -> Usize
+    slot = Heap.alloc_slice[U8](rec_frame_wire_size)
+    defer Heap.free_slice(slot)
+    n: Usize = 0
+    while @rb.pop_slice(slot)
+      @captured.push(deserialize_frame(slot))
+      @total_flushed += 1
+      n += 1
+    end
+    n
+  end
+
+  def dropped_frames() -> U64
+    @rb.dropped
+  end
+
+  def finish_and_write() -> Result[Bool, String]
+    _ = self.drain_ring()
+    mw.write_can_frames_to_mdf4(@output_path, @captured.as_slice, @opts)
+  end
+end

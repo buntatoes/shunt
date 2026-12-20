@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Headless pixel-readback regression tests across all 5 Shunt workspace tabs.
+
+import "std/test" as t
+import "hlgraphics/font" as font
+import "hlgraphics/canvas" as cv
+import "hlgui/src/ui" as ui
+import "ui/theme" as th
+import "ui/state" as st_mod
+import "ui/app" as app_ui
+
+extern "C" def ui_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def ui_free(ptr: Ptr[U8]?) -> Void = "free"
+
+def checksum_buffer(px: Ptr[U32], count: Usize) -> U64
+  h: U64 = 14695981039346656037
+  i: Usize = 0
+  while i < count
+    h = (h ^ px[i].to_u64) * 1099511628211
+    i += 47
+  end
+  h
+end
+
+def test_headless_all_tabs_distinct_and_rendered() -> Void
+  w: I32 = 1280
+  h: I32 = 760
+  px_opt = ui_calloc((w * h).to_usize, 4)
+  t.assert(px_opt != nil, "allocated headless framebuffer")
+  if px_opt == nil
+    return
+  end
+  defer ui_free(px_opt)
+  px = bitcast[Ptr[U32]](px_opt)
+
+  fe = font.font_engine_empty()
+  _ = font.font_engine_init(&fe)
+  defer font.font_engine_close(&fe)
+
+  app = st_mod.AppState.new()
+  app.ensure_sample_workspace()
+  t.assert(app.series.len >= 100, "sample workspace loaded signals")
+  t.assert(app.can_frames.len >= 400, "sample workspace loaded CAN-FD frames")
+  t.assert(app.cycles.len >= 4, "sample workspace segmented battery cycles")
+
+  hashes = Array[U64].new()
+  tab: I32 = 0
+  while tab < 5
+    app.active_tab = tab
+    inp = ui.InputState.new()
+    c = cv.canvas_init(px, w, h)
+    cv.canvas_set_font(&c, &fe)
+    u = ui.Ui.new(c, th.shunt_theme_dark(), inp)
+    u.begin_frame(c, th.shunt_theme_dark(), inp)
+    _ = app_ui.render_shunt_app(u, app, h)
+    u.end_frame()
+    hashes.push(checksum_buffer(px, (w * h).to_usize))
+    tab += 1
+  end
+
+  # Every tab must produce a visually distinct non-blank framebuffer
+  i: Usize = 0
+  while i < hashes.len
+    j = i + 1
+    while j < hashes.len
+      t.assert(hashes[i] != hashes[j], "tab #{i} and tab #{j} framebuffers differ")
+      j += 1
+    end
+    i += 1
+  end
+end

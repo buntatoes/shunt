@@ -1,0 +1,190 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Linux SocketCAN (AF_CAN / SOCK_RAW + CAN_RAW_FD_FRAMES) non-blocking capture backend.
+# On non-Linux hosts (Windows, macOS, FreeBSD), compiles to clean no-op stubs reporting
+# that native SocketCAN is unavailable so virtual/replay capture continues to work.
+
+import "std/result"
+import "core/binary" as bin
+import "os/platform" as plat
+import "can/types" as cant
+
+@[cfg(linux)]
+extern "C" def sc_socket(domain: I32, sock_type: I32, proto: I32) -> I32 = "socket"
+@[cfg(linux)]
+extern "C" def sc_close(fd: I32) -> I32 = "close"
+@[cfg(linux)]
+extern "C" def sc_bind(fd: I32, addr: Ptr[U8], addr_len: U32) -> I32 = "bind"
+@[cfg(linux)]
+extern "C" def sc_setsockopt(fd: I32, level: I32, optname: I32, optval: Ptr[U8], optlen: U32) -> I32 = "setsockopt"
+@[cfg(linux)]
+extern "C" def sc_recv(fd: I32, buf: Ptr[U8], len: Usize, flags: I32) -> Isize = "recv"
+@[cfg(linux)]
+extern "C" def sc_if_nametoindex(ifname: Ptr[U8]) -> U32 = "if_nametoindex"
+@[cfg(linux)]
+extern "C" def sc_fcntl(fd: I32, cmd: I32, arg: I32) -> I32 = "fcntl"
+
+# Linux SocketCAN ABI constants (x86_64/aarch64 Linux)
+const af_can: I32 = 29
+const sock_raw: I32 = 3
+const can_raw: I32 = 1
+const sol_can_raw: I32 = 101
+const can_raw_fd_frames: I32 = 5
+const f_setfl: I32 = 4
+const o_nonblock: I32 = 2048
+const msg_dontwait: I32 = 64
+
+class SocketCanHandle
+  fd: I32
+  iface: String
+  is_open: Bool
+  bus: U16
+
+  def initialize(iface: String, bus: U16 = 0)
+    @fd = -1
+    @iface = iface
+    @is_open = false
+    @bus = bus
+  end
+
+  @[cfg(linux)]
+  def open() -> Result[Bool, String]
+    ifidx = sc_if_nametoindex(@iface.cstr)
+    if ifidx == 0
+      return Result[Bool, String].err("SocketCAN interface not found: #{@iface}")
+    end
+    fd = sc_socket(af_can, sock_raw, can_raw)
+    if fd < 0
+      return Result[Bool, String].err("failed to open AF_CAN socket for #{@iface}")
+    end
+    # Enable CAN-FD frame reception if supported by interface
+    enable_fd = StaticArray[U8, 4].zero()
+    enable_fd[0] = 1
+    _ = sc_setsockopt(fd, sol_can_raw, can_raw_fd_frames, &enable_fd[0], 4)
+    _ = sc_fcntl(fd, f_setfl, o_nonblock)
+
+    # struct sockaddr_can (16 bytes): sa_family (u16=29), pad (u16), can_ifindex (i32), addr (8B)
+    addr = StaticArray[U8, 16].zero()
+    addr[0] = (af_can & 0xFF).to_u8
+    addr[1] = ((af_can >> 8) & 0xFF).to_u8
+    addr[4] = (ifidx & 0xFF).to_u8
+    addr[5] = ((ifidx >> 8) & 0xFF).to_u8
+    addr[6] = ((ifidx >> 16) & 0xFF).to_u8
+    addr[7] = ((ifidx >> 24) & 0xFF).to_u8
+    rc = sc_bind(fd, &addr[0], 16)
+    if rc < 0
+      _ = sc_close(fd)
+      return Result[Bool, String].err("failed to bind SocketCAN interface: #{@iface}")
+    end
+    @fd = fd
+    @is_open = true
+    Result[Bool, String].ok(true)
+  end
+
+  @[cfg(not(linux))]
+  def open() -> Result[Bool, String]
+    Result[Bool, String].err("native SocketCAN is only available on Linux; use virtual or replay source")
+  end
+
+  @[cfg(linux)]
+  def poll_batch(out: Array[cant.CanFrame], max_frames: Usize = 64) -> Usize
+    if !@is_open or @fd < 0
+      return 0
+    end
+    raw = StaticArray[U8, 72].zero()
+    count: Usize = 0
+    while count < max_frames
+      got = sc_recv(@fd, &raw[0], 72, msg_dontwait)
+      if got != 16 and got != 72
+        break
+      end
+      sl = raw.as_slice
+      fr = cant.can_frame_empty()
+      fr.timestamp_ns = plat.wall_now_ns()
+      fr.bus = @bus
+      raw_id = bin.get_u32_le(sl, 0)
+      if (raw_id & 0x80000000) != 0
+        fr.flags = fr.flags | cant.can_flag_ext
+        fr.can_id = raw_id & 0x1FFFFFFF
+      else
+        fr.can_id = raw_id & 0x7FF
+      end
+      if (raw_id & 0x40000000) != 0
+        fr.flags = fr.flags | cant.can_flag_rtr
+      end
+      if (raw_id & 0x20000000) != 0
+        fr.flags = fr.flags | cant.can_flag_err
+      end
+      if got == 72
+        # struct canfd_frame: id(4), len(1), flags(1), res(2), data(64)
+        flen = sl[4]
+        if flen > 64
+          flen = 64
+        end
+        fr.len = flen
+        fr.dlc = cant.can_len_to_dlc(flen, true)
+        fr.flags = fr.flags | cant.can_flag_fd
+        fflags = sl[5]
+        if (fflags & 1) != 0
+          fr.flags = fr.flags | cant.can_flag_brs
+        end
+        if (fflags & 2) != 0
+          fr.flags = fr.flags | cant.can_flag_esi
+        end
+        k: Usize = 0
+        while k < flen.to_usize
+          fr.data[k] = sl[8 + k]
+          k += 1
+        end
+      else
+        # struct can_frame: id(4), dlc(1), pad(3), data(8)
+        dlen = sl[4]
+        if dlen > 8
+          dlen = 8
+        end
+        fr.len = dlen
+        fr.dlc = dlen
+        k: Usize = 0
+        while k < dlen.to_usize
+          fr.data[k] = sl[8 + k]
+          k += 1
+        end
+      end
+      out.push(fr)
+      count += 1
+    end
+    count
+  end
+
+  @[cfg(not(linux))]
+  def poll_batch(out: Array[cant.CanFrame], max_frames: Usize = 64) -> Usize
+    _ = out
+    _ = max_frames
+    0
+  end
+
+  @[cfg(linux)]
+  def close() -> Void
+    if @is_open and @fd >= 0
+      _ = sc_close(@fd)
+      @fd = -1
+      @is_open = false
+    end
+  end
+
+  @[cfg(not(linux))]
+  def close() -> Void
+    @is_open = false
+  end
+end
+
+@[cfg(linux)]
+def socketcan_supported() -> Bool
+  true
+end
+
+@[cfg(not(linux))]
+def socketcan_supported() -> Bool
+  false
+end

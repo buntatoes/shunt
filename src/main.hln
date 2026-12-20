@@ -1,0 +1,187 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Unified Shunt entrypoint:
+#   shunt <subcommand> ...                         -> headless CLI mode
+#   shunt --headless <out.ppm> [--tab <name>]      -> offscreen PPM snapshot
+#   shunt [file.mf4] [file.dbc]                    -> native desktop GUI
+
+import "std/env" as env
+import "hlgraphics/color" as col
+import "hlgraphics/font" as font
+import "hlgraphics/canvas" as cv
+import "hlwin/events" as wev
+import "hlwin/window" as win
+import "hlgui/src/ui" as ui
+import "cli/main_cli" as cli
+import "ui/theme" as th
+import "ui/state" as st_mod
+import "ui/app" as app_ui
+
+extern "C" def main_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def main_free(ptr: Ptr[U8]?) -> Void = "free"
+extern "C" def main_exit(code: I32) -> Void = "exit"
+
+def tab_name_to_idx(name: String) -> I32
+  if name == "battery"
+    return 1
+  elsif name == "can"
+    return 2
+  elsif name == "meta"
+    return 3
+  elsif name == "live"
+    return 4
+  end
+  0
+end
+
+def render_headless_ppm(out_path: String, tab_idx: I32, mdf_path: String, dbc_path: String) -> I32
+  w: I32 = 1280
+  h: I32 = 760
+  px_opt = main_calloc((w * h).to_usize, 4)
+  if px_opt == nil
+    return 1
+  end
+  defer main_free(px_opt)
+  fe = font.font_engine_empty()
+  _ = font.font_engine_init(&fe)
+  defer font.font_engine_close(&fe)
+  app = st_mod.AppState.new()
+  if mdf_path.len > 0
+    _ = app.load_mdf(mdf_path)
+  end
+  if dbc_path.len > 0
+    _ = app.load_dbc(dbc_path, 0)
+  end
+  if app.mdf_path.len == 0
+    app.ensure_sample_workspace()
+  end
+  app.active_tab = tab_idx
+  inp = ui.InputState.new()
+  c = cv.canvas_init(bitcast[Ptr[U32]](px_opt), w, h)
+  cv.canvas_set_font(&c, &fe)
+  u = ui.Ui.new(c, th.shunt_theme_dark(), inp)
+  u.begin_frame(c, th.shunt_theme_dark(), inp)
+  _ = app_ui.render_shunt_app(u, app, h)
+  u.end_frame()
+  if !cv.canvas_save_ppm(&u.canvas, out_path)
+    return 1
+  end
+  0
+end
+
+def main() -> Void
+  raw = env.args()
+  args = Array[String].new()
+  i: Usize = 1
+  while i < raw.len
+    args.push(raw[i])
+    i += 1
+  end
+
+  if args.len > 0 and cli.is_cli_subcommand(args[0])
+    code = cli.run_cli_args(args)
+    if code != 0
+      main_exit(code)
+    end
+    return
+  end
+
+  if args.len > 0 and args[0] == "--headless"
+    out_ppm = "shunt_headless.ppm"
+    if args.len >= 2
+      out_ppm = args[1]
+    end
+    tab_name = cli.parse_opt_value(args, "--tab", "waveforms")
+    mdf_p = cli.parse_opt_value(args, "--mdf", "")
+    dbc_p = cli.parse_opt_value(args, "--dbc", "")
+    code = render_headless_ppm(out_ppm, tab_name_to_idx(tab_name), mdf_p, dbc_p)
+    if code != 0
+      main_exit(code)
+    end
+    return
+  end
+
+  # Interactive native desktop window (Wayland / X11 / Win32 / Cocoa)
+  app = st_mod.AppState.new()
+  ai: Usize = 0
+  while ai < args.len
+    a = args[ai]
+    if a.len >= 4 and a.slice(a.len - 4, a.len).to_string == ".dbc"
+      _ = app.load_dbc(a, 0)
+    elsif a.len >= 4 and (a.slice(a.len - 4, a.len).to_string == ".mf4" or a.slice(a.len - 4, a.len).to_string == ".mdf")
+      _ = app.load_mdf(a)
+    end
+    ai += 1
+  end
+  if app.mdf_path.len == 0
+    app.ensure_sample_workspace()
+  end
+
+  fe = font.font_engine_empty()
+  _ = font.font_engine_init(&fe)
+  defer font.font_engine_close(&fe)
+
+  w = win.window_empty()
+  if !win.window_open(&w, "Shunt - ASAM MDF4/MDF4.3 & CAN DBC Viewer", 1280, 760, wev.DisplayBackend.auto)
+    cli.err_line("shunt: failed to open native display window")
+    main_exit(1)
+    return
+  end
+  defer win.window_close(&w)
+
+  inp = ui.InputState.new()
+  pb0 = win.window_pixel_buffer(&w)
+  p0_opt = pb0.pixels
+  if p0_opt == nil
+    main_exit(1)
+    return
+  end
+  c0 = cv.canvas_init(p0_opt, pb0.width, pb0.height)
+  cv.canvas_set_font(&c0, &fe)
+  u = ui.Ui.new(c0, th.shunt_theme_dark(), inp)
+  w_ptr = &w
+  u.set_clipboard_hooks(
+    fn(s: String) -> Void do
+      _ = win.window_set_clipboard(w_ptr, s)
+    end,
+    fn() -> String do
+      win.window_get_clipboard(w_ptr)
+    end
+  )
+
+  anim = false
+  frames: I32 = 0
+  while !win.window_is_closed(&w)
+    if app.live_running
+      app.step_live(2)
+    end
+    if win.window_needs_redraw(&w) or anim or frames == 0
+      thm = th.shunt_theme_dark()
+      if app.theme_mode == 1
+        thm = th.shunt_theme_light()
+      elsif app.theme_mode == 2
+        thm = th.shunt_theme_high_contrast()
+      end
+      inp.sync_from_win(win.window_input(&w))
+      pb = win.window_pixel_buffer(&w)
+      px_opt = pb.pixels
+      if px_opt != nil
+        c = cv.canvas_init(px_opt, pb.width, pb.height)
+        cv.canvas_set_font(&c, &fe)
+        u.begin_frame(c, thm, inp)
+        anim = app_ui.render_shunt_app(u, app, pb.height)
+        u.end_frame()
+        win.window_set_cursor(&w, u.cursor_hint)
+        _ = win.window_present(&w)
+        frames += 1
+      end
+    end
+    win.window_begin_frame_input(&w)
+    wait_ms: I32 = 16
+    if anim
+      wait_ms = 0
+    end
+    _ = win.window_pump_events(&w, wait_ms)
+  end
+end

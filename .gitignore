@@ -1,0 +1,8 @@
+build/
+*.o
+*.ppm
+*.mf4
+*.parquet
+*.csv
+*.tmp
+.DS_Store

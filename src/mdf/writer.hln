@@ -1,0 +1,611 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# ASAM MDF 4.10 / 4.30 writer (DT and DZ Deflate/Zstd/LZ4 + optional transpose),
+# filtered SignalSeries export, and chunked CAN/CAN-FD bus-logging writer.
+
+import "std/result"
+import "std/fs" as fs
+import "std/time" as tm
+import "os/platform" as plat
+import "core/binary" as bin
+import "core/signal" as sig
+import "mdf/types" as mt
+import "mdf/compression" as comp
+import "can/types" as cant
+
+struct MdfWriteOptions
+  version: U16
+  codec: String
+  transpose: Bool
+  comment: String
+end
+
+def default_write_options() -> MdfWriteOptions
+  MdfWriteOptions.new(410, "none", false, "Written by Shunt")
+end
+
+def patch_u64_le(buf: Array[U8], off: Usize, val: U64) -> Void
+  sl = buf.as_slice
+  sl[off] = (val & 0xFF).to_u8
+  sl[off + 1] = ((val >> 8) & 0xFF).to_u8
+  sl[off + 2] = ((val >> 16) & 0xFF).to_u8
+  sl[off + 3] = ((val >> 24) & 0xFF).to_u8
+  sl[off + 4] = ((val >> 32) & 0xFF).to_u8
+  sl[off + 5] = ((val >> 40) & 0xFF).to_u8
+  sl[off + 6] = ((val >> 48) & 0xFF).to_u8
+  sl[off + 7] = ((val >> 56) & 0xFF).to_u8
+end
+
+def patch_u16_le(buf: Array[U8], off: Usize, val: U16) -> Void
+  sl = buf.as_slice
+  sl[off] = (val & 0xFF).to_u8
+  sl[off + 1] = ((val >> 8) & 0xFF).to_u8
+end
+
+class MdfBuilder
+  buf: Array[U8]
+  version: U16
+
+  def initialize(version: U16 = 410, unfin: Bool = false)
+    @buf = Array[U8].new()
+    @version = version
+    if unfin
+      bin.push_fixed_ascii(@buf, "UnFinMF", 8)
+    else
+      bin.push_fixed_ascii(@buf, "MDF     ", 8)
+    end
+    vstr = "4.10    "
+    if version >= 430
+      vstr = "4.30    "
+    elsif version >= 420
+      vstr = "4.20    "
+    end
+    bin.push_fixed_ascii(@buf, vstr, 8)
+    bin.push_fixed_ascii(@buf, "Shunt   ", 8)
+    bin.push_u16_le(@buf, 0)
+    bin.push_u16_le(@buf, 0)
+    bin.push_u16_le(@buf, version)
+    bin.push_zeros(@buf, 30)
+    if unfin
+      bin.push_u16_le(@buf, 1)
+    else
+      bin.push_u16_le(@buf, 0)
+    end
+    bin.push_u16_le(@buf, 0)
+  end
+
+  def begin_block(sig4: String, link_count: U64) -> Usize
+    bin.pad_to_8(@buf)
+    off = @buf.len
+    bin.push_str_bytes(@buf, sig4)
+    bin.push_u32_le(@buf, 0)
+    bin.push_u64_le(@buf, 0)
+    bin.push_u64_le(@buf, link_count)
+    bin.push_zeros(@buf, link_count.to_usize * 8)
+    off
+  end
+
+  def end_block(off: Usize) -> Void
+    bin.pad_to_8(@buf)
+    blen = (@buf.len - off).to_u64
+    patch_u64_le(@buf, off + 8, blen)
+  end
+
+  def set_link(block_off: Usize, link_idx: Usize, target: U64) -> Void
+    patch_u64_le(@buf, block_off + 24 + link_idx * 8, target)
+  end
+
+  def add_tx(text: String) -> U64
+    if text.len == 0
+      return 0
+    end
+    off = self.begin_block(mt.sig_tx, 0)
+    bin.push_str_bytes(@buf, text)
+    @buf.push(0)
+    self.end_block(off)
+    off.to_u64
+  end
+
+  def add_md(xml_text: String) -> U64
+    if xml_text.len == 0
+      return 0
+    end
+    off = self.begin_block(mt.sig_md, 0)
+    bin.push_str_bytes(@buf, xml_text)
+    @buf.push(0)
+    self.end_block(off)
+    off.to_u64
+  end
+
+  def add_fh(comment_xml: String) -> U64
+    md = self.add_md(comment_xml)
+    off = self.begin_block(mt.sig_fh, 2)
+    self.set_link(off, 1, md)
+    bin.push_u64_le(@buf, tm.now_ns().to_u64)
+    bin.push_u16_le(@buf, 0)
+    bin.push_u16_le(@buf, 0)
+    @buf.push(0)
+    bin.push_zeros(@buf, 3)
+    self.end_block(off)
+    off.to_u64
+  end
+
+  def add_hd(dg_first: U64, fh_first: U64, at_first: U64, ev_first: U64, comment_xml: String, start_ns: U64) -> U64
+    # HDBLOCK must sit at file offset 64.
+    off = self.begin_block(mt.sig_hd, 6)
+    self.set_link(off, 0, dg_first)
+    self.set_link(off, 1, fh_first)
+    self.set_link(off, 3, at_first)
+    self.set_link(off, 4, ev_first)
+    md_off: U64 = 0
+    bin.push_u64_le(@buf, start_ns)
+    bin.push_u16_le(@buf, 0)
+    bin.push_u16_le(@buf, 0)
+    @buf.push(0)
+    @buf.push(0)
+    @buf.push(0)
+    @buf.push(0)
+    bin.push_f64_le(@buf, 0.0)
+    bin.push_f64_le(@buf, 0.0)
+    self.end_block(off)
+    if comment_xml.len > 0
+      md_off = self.add_md(comment_xml)
+      self.set_link(off, 5, md_off)
+    end
+    off.to_u64
+  end
+
+  def add_si(name: String, path: String, si_type: U8, bus_type: U8) -> U64
+    nm = self.add_tx(name)
+    pt = self.add_tx(path)
+    off = self.begin_block(mt.sig_si, 3)
+    self.set_link(off, 0, nm)
+    self.set_link(off, 1, pt)
+    @buf.push(si_type)
+    @buf.push(bus_type)
+    @buf.push(0)
+    bin.push_zeros(@buf, 5)
+    self.end_block(off)
+    off.to_u64
+  end
+
+  def add_cc_linear(p1: F64, p2: F64, unit: String = "") -> U64
+    u_off = self.add_tx(unit)
+    off = self.begin_block(mt.sig_cc, 4)
+    self.set_link(off, 1, u_off)
+    @buf.push(mt.mdf_cc_linear)
+    @buf.push(0)
+    bin.push_u16_le(@buf, 0)
+    bin.push_u16_le(@buf, 0)
+    bin.push_u16_le(@buf, 2)
+    bin.push_f64_le(@buf, 0.0)
+    bin.push_f64_le(@buf, 0.0)
+    bin.push_f64_le(@buf, p1)
+    bin.push_f64_le(@buf, p2)
+    self.end_block(off)
+    off.to_u64
+  end
+
+  def add_cc_identity(unit: String = "") -> U64
+    u_off = self.add_tx(unit)
+    off = self.begin_block(mt.sig_cc, 4)
+    self.set_link(off, 1, u_off)
+    @buf.push(mt.mdf_cc_identity)
+    @buf.push(0)
+    bin.push_u16_le(@buf, 0)
+    bin.push_u16_le(@buf, 0)
+    bin.push_u16_le(@buf, 0)
+    bin.push_f64_le(@buf, 0.0)
+    bin.push_f64_le(@buf, 0.0)
+    self.end_block(off)
+    off.to_u64
+  end
+
+  def add_cn(
+      name: String,
+      unit: String,
+      comment: String,
+      cn_type: U8,
+      sync_type: U8,
+      data_type: U8,
+      byte_offset: U32,
+      bit_offset: U8,
+      bit_count: U32,
+      flags: U32,
+      inval_bit_pos: U32,
+      cc_off: U64,
+      comp_off: U64,
+      data_off: U64,
+      si_off: U64
+    ) -> U64
+    tx_name = self.add_tx(name)
+    tx_unit = self.add_tx(unit)
+    tx_comm = self.add_tx(comment)
+    off = self.begin_block(mt.sig_cn, 8)
+    self.set_link(off, 1, comp_off)
+    self.set_link(off, 2, tx_name)
+    self.set_link(off, 3, si_off)
+    self.set_link(off, 4, cc_off)
+    self.set_link(off, 5, data_off)
+    self.set_link(off, 6, tx_unit)
+    self.set_link(off, 7, tx_comm)
+    @buf.push(cn_type)
+    @buf.push(sync_type)
+    @buf.push(data_type)
+    @buf.push(bit_offset)
+    bin.push_u32_le(@buf, byte_offset)
+    bin.push_u32_le(@buf, bit_count)
+    bin.push_u32_le(@buf, flags)
+    bin.push_u32_le(@buf, inval_bit_pos)
+    @buf.push(0)
+    @buf.push(0)
+    bin.push_u16_le(@buf, 0)
+    bin.push_f64_le(@buf, 0.0)
+    bin.push_f64_le(@buf, 0.0)
+    bin.push_f64_le(@buf, 0.0)
+    bin.push_f64_le(@buf, 0.0)
+    bin.push_f64_le(@buf, 0.0)
+    bin.push_f64_le(@buf, 0.0)
+    self.end_block(off)
+    off.to_u64
+  end
+
+  def add_cg(
+      record_id: U64,
+      cycle_count: U64,
+      flags: U16,
+      data_bytes: U32,
+      inval_bytes: U32,
+      acq_name: String,
+      cn_first: U64,
+      si_off: U64
+    ) -> U64
+    tx_acq = self.add_tx(acq_name)
+    off = self.begin_block(mt.sig_cg, 6)
+    self.set_link(off, 1, cn_first)
+    self.set_link(off, 2, tx_acq)
+    self.set_link(off, 3, si_off)
+    bin.push_u64_le(@buf, record_id)
+    bin.push_u64_le(@buf, cycle_count)
+    bin.push_u16_le(@buf, flags)
+    bin.push_u16_le(@buf, 46)
+    bin.push_u32_le(@buf, 0)
+    bin.push_u32_le(@buf, data_bytes)
+    bin.push_u32_le(@buf, inval_bytes)
+    self.end_block(off)
+    off.to_u64
+  end
+
+  def add_dg(cg_first: U64, data_off: U64, rec_id_size: U8) -> U64
+    off = self.begin_block(mt.sig_dg, 4)
+    self.set_link(off, 1, cg_first)
+    self.set_link(off, 2, data_off)
+    @buf.push(rec_id_size)
+    bin.push_zeros(@buf, 7)
+    self.end_block(off)
+    off.to_u64
+  end
+
+  def add_dt(payload: Slice[U8]) -> U64
+    off = self.begin_block(mt.sig_dt, 0)
+    i: Usize = 0
+    while i < payload.len
+      @buf.push(payload[i])
+      i += 1
+    end
+    self.end_block(off)
+    off.to_u64
+  end
+
+  def add_sd(payload: Slice[U8]) -> U64
+    off = self.begin_block(mt.sig_sd, 0)
+    i: Usize = 0
+    while i < payload.len
+      @buf.push(payload[i])
+      i += 1
+    end
+    self.end_block(off)
+    off.to_u64
+  end
+
+  def add_dz(raw_payload: Slice[U8], orig_id_2: String, zip_type: U8, zip_param: U32) -> Result[U64, String]
+    cres = comp.compress_dz_payload(raw_payload, zip_type, zip_param)
+    packed = Array[U8].new()
+    match cres
+    when .err(e)
+      return Result[U64, String].err(e)
+    when .ok(arr)
+      packed = arr
+    end
+    off = self.begin_block(mt.sig_dz, 0)
+    if orig_id_2.len >= 2
+      @buf.push(orig_id_2[0])
+      @buf.push(orig_id_2[1])
+    else
+      @buf.push(68)
+      @buf.push(84)
+    end
+    @buf.push(zip_type)
+    @buf.push(0)
+    bin.push_u32_le(@buf, zip_param)
+    bin.push_u64_le(@buf, raw_payload.len.to_u64)
+    bin.push_u64_le(@buf, packed.len.to_u64)
+    i: Usize = 0
+    while i < packed.len
+      @buf.push(packed[i])
+      i += 1
+    end
+    self.end_block(off)
+    Result[U64, String].ok(off.to_u64)
+  end
+
+  def add_gd(target_off: U64, min_version: U16) -> U64
+    off = self.begin_block(mt.sig_gd, 1)
+    self.set_link(off, 0, target_off)
+    bin.push_u16_le(@buf, min_version)
+    bin.push_zeros(@buf, 6)
+    self.end_block(off)
+    off.to_u64
+  end
+
+  def add_ev(name: String, comment: String, time_s: F64, ev_type: U8, ev_next: U64) -> U64
+    tx_n = self.add_tx(name)
+    tx_c = self.add_tx(comment)
+    off = self.begin_block(mt.sig_ev, 5)
+    self.set_link(off, 0, ev_next)
+    self.set_link(off, 3, tx_n)
+    self.set_link(off, 4, tx_c)
+    @buf.push(ev_type)
+    @buf.push(1)
+    @buf.push(0)
+    @buf.push(0)
+    @buf.push(0)
+    bin.push_zeros(@buf, 3)
+    # Represent time in nanoseconds: sync_base * 1e-9
+    base_ns = (time_s * 1000000000.0).to_i64
+    bin.push_u64_le(@buf, bitcast[U64](base_ns))
+    bin.push_f64_le(@buf, 0.000000001)
+    self.end_block(off)
+    off.to_u64
+  end
+
+  def add_at_embedded(filename: String, mime: String, comment: String, raw: Slice[U8], compress_zstd: Bool, at_next: U64) -> Result[U64, String]
+    tx_f = self.add_tx(filename)
+    tx_m = self.add_tx(mime)
+    tx_c = self.add_tx(comment)
+    payload = Array[U8].new()
+    flags: U16 = mt.mdf_at_f_embedded
+    if compress_zstd
+      cres = comp.compress_dz_payload(raw, mt.mdf_dz_zstd, 0)
+      match cres
+      when .err(e)
+        return Result[U64, String].err(e)
+      when .ok(arr)
+        payload = arr
+        flags = flags | mt.mdf_at_f_compressed
+      end
+    else
+      i: Usize = 0
+      while i < raw.len
+        payload.push(raw[i])
+        i += 1
+      end
+    end
+    off = self.begin_block(mt.sig_at, 4)
+    self.set_link(off, 0, at_next)
+    self.set_link(off, 1, tx_f)
+    self.set_link(off, 2, tx_m)
+    self.set_link(off, 3, tx_c)
+    bin.push_u16_le(@buf, flags)
+    bin.push_u16_le(@buf, 0)
+    bin.push_zeros(@buf, 4)
+    bin.push_zeros(@buf, 16)
+    bin.push_u64_le(@buf, raw.len.to_u64)
+    bin.push_u64_le(@buf, payload.len.to_u64)
+    k: Usize = 0
+    while k < payload.len
+      @buf.push(payload[k])
+      k += 1
+    end
+    self.end_block(off)
+    Result[U64, String].ok(off.to_u64)
+  end
+end
+
+def resolve_zip_type(codec: String, transpose: Bool) -> U8?
+  if codec == "none" or codec == ""
+    return nil
+  elsif codec == "deflate" or codec == "zlib"
+    if transpose
+      return mt.mdf_dz_transpose_deflate
+    end
+    return mt.mdf_dz_deflate
+  elsif codec == "zstd"
+    if transpose
+      return mt.mdf_dz_transpose_zstd
+    end
+    return mt.mdf_dz_zstd
+  elsif codec == "lz4"
+    if transpose
+      return mt.mdf_dz_transpose_lz4
+    end
+    return mt.mdf_dz_lz4
+  end
+  nil
+end
+
+# Writes a collection of aligned or single-group SignalSeries to a finalized MDF 4.10 / 4.30 file.
+def export_series_to_mdf4(path: String, series_list: Array[sig.SignalSeries], opts: MdfWriteOptions) -> Result[Bool, String]
+  if series_list.len == 0
+    return Result[Bool, String].err("no channels to export")
+  end
+  b = MdfBuilder.new(opts.version, false)
+  # Reserve HD at offset 64
+  hd_off = b.add_hd(0, 0, 0, 0, "", tm.now_ns().to_u64)
+  fh_off = b.add_fh("<FHcomment><TX>Exported by Shunt</TX><tool_id>shunt</tool_id><tool_version>0.1.0</tool_version></FHcomment>")
+  b.set_link(hd_off.to_usize, 1, fh_off)
+  if opts.comment.len > 0
+    md_off = b.add_md("<HDcomment><TX>#{opts.comment}</TX></HDcomment>")
+    b.set_link(hd_off.to_usize, 5, md_off)
+  end
+
+  # Master time + N F64 channels + invalidation bytes
+  n_ch = series_list.len
+  n_rows = series_list[0].len()
+  inval_bytes = ((n_ch + 7) / 8).to_u32
+  data_bytes = (8 + n_ch * 8).to_u32
+  rec_buf = Array[U8].new()
+  r: Usize = 0
+  while r < n_rows
+    bin.push_f64_le(rec_buf, series_list[0].times_s[r])
+    ci: Usize = 0
+    while ci < n_ch
+      s = series_list[ci]
+      v = 0.0
+      if r < s.values.len
+        v = s.values[r]
+      end
+      bin.push_f64_le(rec_buf, v)
+      ci += 1
+    end
+    ib_idx: U32 = 0
+    while ib_idx < inval_bytes
+      mask: U8 = 0
+      bit: U32 = 0
+      while bit < 8
+        ch_i = (ib_idx * 8 + bit).to_usize
+        if ch_i < n_ch
+          s = series_list[ch_i]
+          if r < s.invalid.len and s.invalid[r]
+            mask = mask | (1.to_u8 << bit.to_u8)
+          end
+        end
+        bit += 1
+      end
+      rec_buf.push(mask)
+      ib_idx += 1
+    end
+    r += 1
+  end
+
+  zt_opt = resolve_zip_type(opts.codec, opts.transpose)
+  data_off: U64 = 0
+  if zt_opt == nil
+    data_off = b.add_dt(rec_buf.as_slice)
+  else
+    dz_res = b.add_dz(rec_buf.as_slice, "DT", zt_opt, data_bytes + inval_bytes)
+    match dz_res
+    when .err(e)
+      return Result[Bool, String].err(e)
+    when .ok(off)
+      data_off = off
+    end
+  end
+
+  # Chain CN blocks (master first, then data channels)
+  cn_offsets = Array[U64].new()
+  master_cn = b.add_cn("t", "s", "Master time", mt.mdf_cn_master, mt.mdf_sync_time, mt.mdf_dt_real_le, 0, 0, 64, mt.mdf_cn_f_monotonic, 0, 0, 0, 0, 0)
+  cn_offsets.push(master_cn)
+  ci: Usize = 0
+  while ci < n_ch
+    s = series_list[ci]
+    bo = (8 + ci * 8).to_u32
+    cn = b.add_cn(s.name, s.unit, s.comment, mt.mdf_cn_fixed, mt.mdf_sync_none, mt.mdf_dt_real_le, bo, 0, 64, mt.mdf_cn_f_invalid_valid, ci.to_u32, 0, 0, 0, 0)
+    cn_offsets.push(cn)
+    ci += 1
+  end
+  k: Usize = 0
+  while k + 1 < cn_offsets.len
+    b.set_link(cn_offsets[k].to_usize, 0, cn_offsets[k + 1])
+    k += 1
+  end
+  cg_off = b.add_cg(0, n_rows.to_u64, 0, data_bytes, inval_bytes, "shunt_export", master_cn, 0)
+  dg_off = b.add_dg(cg_off, data_off, 0)
+  b.set_link(hd_off.to_usize, 0, dg_off)
+  plat.write_file_atomic(path, b.buf.as_slice)
+end
+
+# Writes a sequence of CAN / CAN-FD frames as an ASAM MDF4 Bus Logging file.
+def write_can_frames_to_mdf4(path: String, frames: Slice[cant.CanFrame], opts: MdfWriteOptions) -> Result[Bool, String]
+  b = MdfBuilder.new(opts.version, false)
+  hd_off = b.add_hd(0, 0, 0, 0, "", tm.now_ns().to_u64)
+  fh_off = b.add_fh("<FHcomment><TX>CAN bus recording by Shunt</TX><tool_id>shunt</tool_id></FHcomment>")
+  b.set_link(hd_off.to_usize, 1, fh_off)
+
+  # Fixed 80-byte record layout:
+  #   0..7   : timestamp (F64 LE seconds relative to start)
+  #   8..11  : CAN_DataFrame.ID (U32 LE, bit 31 = IDE)
+  #   12     : CAN_DataFrame.BusChannel (U8)
+  #   13     : CAN_DataFrame.DLC (U8)
+  #   14     : CAN_DataFrame.DataLength (U8)
+  #   15     : CAN_DataFrame.Flags (bit0=IDE, bit1=RTR, bit2=ERR, bit3=EDL/FD, bit4=BRS, bit5=ESI, bit6=Dir/Tx)
+  #   16..79 : CAN_DataFrame.DataBytes (64 bytes fixed, CAN-FD ready)
+  rec_size: U32 = 80
+  rec_buf = Array[U8].new()
+  t0_ns: I64 = 0
+  if frames.len > 0
+    t0_ns = frames[0].timestamp_ns
+  end
+  fi: Usize = 0
+  while fi < frames.len
+    fr = frames[fi]
+    t_s = (fr.timestamp_ns - t0_ns).to_f64 / 1000000000.0
+    bin.push_f64_le(rec_buf, t_s)
+    id_word = fr.can_id
+    if (fr.flags & cant.can_flag_ext) != 0
+      id_word = id_word | 0x80000000
+    end
+    bin.push_u32_le(rec_buf, id_word)
+    rec_buf.push((fr.bus & 0xFF).to_u8)
+    rec_buf.push(fr.dlc)
+    rec_buf.push(fr.len)
+    rec_buf.push(fr.flags)
+    bi: Usize = 0
+    while bi < 64
+      if bi < fr.len.to_usize
+        rec_buf.push(fr.data[bi])
+      else
+        rec_buf.push(0)
+      end
+      bi += 1
+    end
+    fi += 1
+  end
+
+  zt_opt = resolve_zip_type(opts.codec, opts.transpose)
+  data_off: U64 = 0
+  if zt_opt == nil
+    data_off = b.add_dt(rec_buf.as_slice)
+  else
+    dz_res = b.add_dz(rec_buf.as_slice, "DT", zt_opt, rec_size)
+    match dz_res
+    when .err(e)
+      return Result[Bool, String].err(e)
+    when .ok(off)
+      data_off = off
+    end
+  end
+
+  si_can = b.add_si("CAN", "CAN", mt.mdf_si_bus, mt.mdf_bus_can)
+  c_t = b.add_cn("t", "s", "Timestamp", mt.mdf_cn_master, mt.mdf_sync_time, mt.mdf_dt_real_le, 0, 0, 64, mt.mdf_cn_f_monotonic, 0, 0, 0, 0, si_can)
+  c_id = b.add_cn("ID", "", "CAN Identifier", mt.mdf_cn_fixed, mt.mdf_sync_none, mt.mdf_dt_uint_le, 8, 0, 32, mt.mdf_cn_f_bus_event, 0, 0, 0, 0, si_can)
+  c_bus = b.add_cn("BusChannel", "", "Bus Channel", mt.mdf_cn_fixed, mt.mdf_sync_none, mt.mdf_dt_uint_le, 12, 0, 8, mt.mdf_cn_f_bus_event, 0, 0, 0, 0, si_can)
+  c_dlc = b.add_cn("DLC", "", "Data Length Code", mt.mdf_cn_fixed, mt.mdf_sync_none, mt.mdf_dt_uint_le, 13, 0, 8, mt.mdf_cn_f_bus_event, 0, 0, 0, 0, si_can)
+  c_len = b.add_cn("DataLength", "", "Payload Length", mt.mdf_cn_fixed, mt.mdf_sync_none, mt.mdf_dt_uint_le, 14, 0, 8, mt.mdf_cn_f_bus_event, 0, 0, 0, 0, si_can)
+  c_flg = b.add_cn("Flags", "", "Frame Flags", mt.mdf_cn_fixed, mt.mdf_sync_none, mt.mdf_dt_uint_le, 15, 0, 8, mt.mdf_cn_f_bus_event, 0, 0, 0, 0, si_can)
+  c_data = b.add_cn("DataBytes", "", "CAN Payload", mt.mdf_cn_fixed, mt.mdf_sync_none, mt.mdf_dt_byte_array, 16, 0, 512, mt.mdf_cn_f_bus_event, 0, 0, 0, 0, si_can)
+  c_frame = b.add_cn("CAN_DataFrame", "", "ASAM MDF4 CAN Data Frame", mt.mdf_cn_fixed, mt.mdf_sync_none, mt.mdf_dt_byte_array, 8, 0, 576, mt.mdf_cn_f_bus_event, 0, 0, c_id, 0, si_can)
+
+  b.set_link(c_t.to_usize, 0, c_frame)
+  b.set_link(c_id.to_usize, 0, c_bus)
+  b.set_link(c_bus.to_usize, 0, c_dlc)
+  b.set_link(c_dlc.to_usize, 0, c_len)
+  b.set_link(c_len.to_usize, 0, c_flg)
+  b.set_link(c_flg.to_usize, 0, c_data)
+
+  cg_off = b.add_cg(0, frames.len.to_u64, mt.mdf_cg_f_bus_event, rec_size, 0, "CAN_DataFrame", c_t, si_can)
+  dg_off = b.add_dg(cg_off, data_off, 0)
+  b.set_link(hd_off.to_usize, 0, dg_off)
+  plat.write_file_atomic(path, b.buf.as_slice)
+end

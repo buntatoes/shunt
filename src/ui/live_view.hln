@@ -1,0 +1,126 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Live CAN / CAN-FD capture dashboard (Linux SocketCAN + cross-platform Virtual BMS replay).
+
+import "hlgraphics/color" as col
+import "hlgui/src/ui" as ui
+import "mdf/writer" as mw
+import "can/socketcan_linux" as scan
+import "can/recorder" as rec
+import "dbc/decode_stream" as ds
+import "ui/theme" as th
+import "ui/state" as st_mod
+
+def draw_live_tab(u: ui.Ui, app: st_mod.AppState, height: I32) -> Void
+  _ = height
+  ifaces = Array[String].new()
+  ifaces.push("virtual (BMS CAN-FD)")
+  if scan.socketcan_supported()
+    ifaces.push("can0 (SocketCAN)")
+    ifaces.push("vcan0 (Virtual SocketCAN)")
+  end
+  u.hstack(30, 8) do |row|
+    app.live_iface_idx = row.combo_box("live_iface", "Source", ifaces, app.live_iface_idx)
+    if !app.live_running
+      if row.button("Start Stream")
+        if app.live_iface_idx == 0
+          app.live_running = true
+          app.show_toast("Started Virtual BMS CAN-FD stream", false)
+        else
+          ifname = "can0"
+          if app.live_iface_idx == 2
+            ifname = "vcan0"
+          end
+          sk = scan.SocketCanHandle.new(ifname, 0)
+          sr = sk.open()
+          match sr
+          when .ok(_)
+            app.live_sock = sk
+            app.live_running = true
+            app.show_toast("Opened SocketCAN #{ifname}", false)
+          when .err(e)
+            app.show_toast("SocketCAN error: #{e}", true)
+          end
+        end
+      end
+    else
+      if row.button("Stop Stream")
+        app.live_running = false
+        sk = app.live_sock
+        if sk != nil
+          sk.close()
+          app.live_sock = nil
+        end
+        app.show_toast("Stopped live stream", false)
+      end
+    end
+
+    if !app.live_recording
+      if row.button("Record MDF4")
+        app.live_recorder = rec.CanMdfRecorder.new("live_capture.mf4", mw.MdfWriteOptions.new(430, "zstd", false, "Shunt live recording"))
+        app.live_recording = true
+        app.show_toast("Recording to live_capture.mf4 (Zstd MDF 4.30)", false)
+      end
+    else
+      if row.button("Stop & Save")
+        app.live_recording = false
+        ro = app.live_recorder
+        if ro != nil
+          wr = ro.finish_and_write()
+          match wr
+          when .ok(_)
+            app.show_toast("Saved #{ro.total_flushed} frames -> live_capture.mf4", false)
+          when .err(e)
+            app.show_toast("Save failed: #{e}", true)
+          end
+          app.live_recorder = nil
+        end
+      end
+    end
+
+    st_lbl = "IDLE"
+    st_col = u.theme.text_muted
+    if app.live_recording
+      st_lbl = "REC"
+      st_col = u.theme.danger
+    elsif app.live_running
+      st_lbl = "LIVE"
+      st_col = u.theme.success
+    end
+    row.badge(st_lbl, st_col)
+    row.badge("RX=#{app.live_rx_count}", u.theme.accent)
+  end
+
+  u.heading("Live Pack Voltage (V)")
+  u.plot_lines(app.live_v_history, 355.0.to_f32, 410.0.to_f32, 100, col.rgb(56, 189, 248))
+
+  u.heading("Live Pack Current (A)")
+  u.plot_lines(app.live_i_history, -65.0.to_f32, 65.0.to_f32, 100, col.rgb(251, 191, 36))
+
+  u.heading("Live State of Charge (%)")
+  u.plot_lines(app.live_soc_history, 0.0.to_f32, 100.0.to_f32, 76, col.rgb(52, 211, 153))
+
+  # Recent decoded frames table
+  cols = Array[ui.TableColumn].new()
+  cols.push(ui.TableColumn.new("CAN ID", 112, false))
+  cols.push(ui.TableColumn.new("Len", 45, false))
+  cols.push(ui.TableColumn.new("Decoded Preview", 0, false))
+  rows = Array[Array[String]].new()
+  cnt = app.live_recent_frames.len
+  start: Usize = 0
+  if cnt > 6
+    start = cnt - 6
+  end
+  i = cnt
+  while i > start
+    i -= 1
+    fr = app.live_recent_frames[i]
+    r = Array[String].new()
+    r.push(th.fmt_hex_id(fr.can_id, (fr.flags & 1) != 0))
+    r.push("#{fr.len}")
+    r.push(ds.format_frame_summary(app.dbcs, fr))
+    rows.push(r)
+  end
+  _ = u.table("live_recent_tbl", cols, rows, -1, 140)
+end
