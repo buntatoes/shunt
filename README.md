@@ -58,6 +58,10 @@ make test
 ./build/shunt build/fixtures/canfd_bus.mf4 build/fixtures/ev_powertrain.dbc
 ```
 
+## Trademarks & Independence
+
+**ASAM**, **ASAM MDF**, and **MDF4** are trademarks of ASAM e.V. **Vector** and the **DBC** database format are associated with Vector Informatik GmbH. Apache Parquet™ is a trademark of the Apache Software Foundation. Format names identify file compatibility only; `shunt` is an independent open-source project written in H with no affiliation with or endorsement by ASAM e.V. or Vector Informatik GmbH.
+
 ## License
 
 MIT — see [LICENSE](LICENSE). Version history is tracked in [CHANGELOG.md](CHANGELOG.md).
