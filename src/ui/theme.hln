@@ -77,6 +77,20 @@ def shunt_theme_name(mode: I32) -> String
   hth.theme_preset_name(m)
 end
 
+def shunt_theme_style_by_index(mode: I32) -> hth.ThemeStyle
+  n = shunt_theme_count()
+  m = mode % n
+  if m < 0
+    m = m + n
+  end
+  if m == 0 or m == 1 or m == 3 or m == 4
+    return hth.theme_style_default()
+  elsif m == 2
+    return hth.theme_style_by_index(4)
+  end
+  hth.theme_style_by_index(m)
+end
+
 def shunt_theme_index_from_name(name: String) -> I32
   ti = hth.theme_index_from_name(name)
   if ti == 2

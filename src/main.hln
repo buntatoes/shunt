@@ -62,8 +62,9 @@ def render_headless_ppm(out_path: String, tab_idx: I32, mdf_path: String, dbc_pa
   c = cv.canvas_init(bitcast[Ptr[U32]](px_opt), w, h)
   cv.canvas_set_font(&c, &fe)
   thm0 = th.shunt_theme_by_index(app.theme_mode)
+  st0 = th.shunt_theme_style_by_index(app.theme_mode)
   u = ui.Ui.new(c, thm0, inp)
-  u.begin_frame(c, thm0, inp)
+  u.begin_frame_styled(c, thm0, st0, inp)
   _ = app_ui.render_shunt_app(u, app, h)
   u.end_frame()
   if !cv.canvas_save_ppm(&u.canvas, out_path)
@@ -174,13 +175,14 @@ def main() -> Void
     end
     if win.window_needs_redraw(&w) or anim or frames == 0
       thm = th.shunt_theme_by_index(app.theme_mode)
+      sty = th.shunt_theme_style_by_index(app.theme_mode)
       inp.sync_from_win(win.window_input(&w))
       pb = win.window_pixel_buffer(&w)
       px_opt = pb.pixels
       if px_opt != nil
         c = cv.canvas_init(px_opt, pb.width, pb.height)
         cv.canvas_set_font(&c, &fe)
-        u.begin_frame(c, thm, inp)
+        u.begin_frame_styled(c, thm, sty, inp)
         anim = app_ui.render_shunt_app(u, app, pb.height)
         u.end_frame()
         win.window_set_cursor(&w, u.cursor_hint)
