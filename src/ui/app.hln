@@ -84,8 +84,8 @@ def render_shunt_app(u: ui.Ui, app: st_mod.AppState, win_h: I32) -> Bool
         app.mdf_path = ""
         app.ensure_sample_workspace()
       end
-      if bar.button("Theme")
-        app.theme_mode = (app.theme_mode + 1) % 3
+      if bar.button("Theme: #{th.shunt_theme_name(app.theme_mode)}")
+        app.theme_mode = (app.theme_mode + 1) % th.shunt_theme_count()
       end
       if app.mdf_version > 0
         bar.badge("MDF #{app.mdf_version}", u.theme.accent)

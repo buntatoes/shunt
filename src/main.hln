@@ -35,7 +35,7 @@ def tab_name_to_idx(name: String) -> I32
   0
 end
 
-def render_headless_ppm(out_path: String, tab_idx: I32, mdf_path: String, dbc_path: String) -> I32
+def render_headless_ppm(out_path: String, tab_idx: I32, mdf_path: String, dbc_path: String, theme_mode: I32) -> I32
   w: I32 = 1280
   h: I32 = 760
   px_opt = main_calloc((w * h).to_usize, 4)
@@ -47,6 +47,7 @@ def render_headless_ppm(out_path: String, tab_idx: I32, mdf_path: String, dbc_pa
   _ = font.font_engine_init(&fe)
   defer font.font_engine_close(&fe)
   app = st_mod.AppState.new()
+  app.theme_mode = theme_mode
   if mdf_path.len > 0
     _ = app.load_mdf(mdf_path)
   end
@@ -60,8 +61,9 @@ def render_headless_ppm(out_path: String, tab_idx: I32, mdf_path: String, dbc_pa
   inp = ui.InputState.new()
   c = cv.canvas_init(bitcast[Ptr[U32]](px_opt), w, h)
   cv.canvas_set_font(&c, &fe)
-  u = ui.Ui.new(c, th.shunt_theme_dark(), inp)
-  u.begin_frame(c, th.shunt_theme_dark(), inp)
+  thm0 = th.shunt_theme_by_index(app.theme_mode)
+  u = ui.Ui.new(c, thm0, inp)
+  u.begin_frame(c, thm0, inp)
   _ = app_ui.render_shunt_app(u, app, h)
   u.end_frame()
   if !cv.canvas_save_ppm(&u.canvas, out_path)
@@ -95,7 +97,15 @@ def main() -> Void
     tab_name = cli.parse_opt_value(args, "--tab", "waveforms")
     mdf_p = cli.parse_opt_value(args, "--mdf", "")
     dbc_p = cli.parse_opt_value(args, "--dbc", "")
-    code = render_headless_ppm(out_ppm, tab_name_to_idx(tab_name), mdf_p, dbc_p)
+    theme_opt = cli.parse_opt_value(args, "--theme", "")
+    t_mode: I32 = 0
+    if theme_opt.len > 0
+      parsed_tm = th.shunt_theme_index_from_name(theme_opt)
+      if parsed_tm >= 0
+        t_mode = parsed_tm
+      end
+    end
+    code = render_headless_ppm(out_ppm, tab_name_to_idx(tab_name), mdf_p, dbc_p, t_mode)
     if code != 0
       main_exit(code)
     end
@@ -107,7 +117,13 @@ def main() -> Void
   ai: Usize = 0
   while ai < args.len
     a = args[ai]
-    if a.len >= 4 and a.slice(a.len - 4, a.len).to_string == ".dbc"
+    if a == "--theme" and ai + 1 < args.len
+      ai += 1
+      parsed_tm = th.shunt_theme_index_from_name(args[ai])
+      if parsed_tm >= 0
+        app.theme_mode = parsed_tm
+      end
+    elsif a.len >= 4 and a.slice(a.len - 4, a.len).to_string == ".dbc"
       _ = app.load_dbc(a, 0)
     elsif a.len >= 4 and (a.slice(a.len - 4, a.len).to_string == ".mf4" or a.slice(a.len - 4, a.len).to_string == ".mdf")
       _ = app.load_mdf(a)
@@ -139,7 +155,7 @@ def main() -> Void
   end
   c0 = cv.canvas_init(p0_opt, pb0.width, pb0.height)
   cv.canvas_set_font(&c0, &fe)
-  u = ui.Ui.new(c0, th.shunt_theme_dark(), inp)
+  u = ui.Ui.new(c0, th.shunt_theme_by_index(app.theme_mode), inp)
   w_ptr = &w
   u.set_clipboard_hooks(
     fn(s: String) -> Void do
@@ -157,12 +173,7 @@ def main() -> Void
       app.step_live(2)
     end
     if win.window_needs_redraw(&w) or anim or frames == 0
-      thm = th.shunt_theme_dark()
-      if app.theme_mode == 1
-        thm = th.shunt_theme_light()
-      elsif app.theme_mode == 2
-        thm = th.shunt_theme_high_contrast()
-      end
+      thm = th.shunt_theme_by_index(app.theme_mode)
       inp.sync_from_win(win.window_input(&w))
       pb = win.window_pixel_buffer(&w)
       px_opt = pb.pixels
