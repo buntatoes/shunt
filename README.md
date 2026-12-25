@@ -1,6 +1,6 @@
 # Shunt
 
-![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 An automotive and battery-lab measurement viewer, live CAN logger, and CLI written in [H](https://github.com/hlangdev/h-lang).
 
@@ -13,7 +13,7 @@ Shunt reads and writes ASAM MDF4 / MDF4.3 measurement files, decodes Vector `.db
 - **Battery Lab Analytics:** Pack channel auto-discovery and TOML profiles, cell voltage/temperature min/max/spread heatmaps, instantaneous power and C-rate, trapezoidal `Ah`/`Wh` integration with gap clamping, step-edge DC internal resistance estimates, and charge/discharge/rest cycle segmentation.
 - **Live Capture & Recording:** Linux SocketCAN (CAN 2.0 and CAN-FD) plus a cross-platform virtual BMS and MDF4 replay source feeding a bounded ring buffer and chunked MDF4 recorder.
 - **Exports & CLI:** Headless `shunt-cli` and unified `shunt` subcommands for `inspect`, `stats`, `decode-can`, `battery`, `export-csv`, `export-json`, `export-mf4`, `export-parquet`, `record`, `gen-fixtures`, and `verify`.
-- **Desktop GUI:** Cross-platform `hlgui` / `hlwin` / `hlgraphics` interface with min-max decimated waveform plotting, dual A/B cursors, battery heatmaps, CAN frame and bit-layout inspector, metadata/block browser, live capture dashboard, dark/light/high-contrast themes, and headless PPM snapshot output.
+- **Desktop GUI:** Cross-platform `hlgui` / `hlwin` / `hlgraphics` interface with min-max decimated waveform plotting, dual A/B cursors, battery heatmaps, CAN frame and bit-layout inspector, metadata/block browser, live capture dashboard, built-in `hlgui` theme presets (`--theme <name>` or toolbar cycling), and headless PPM snapshot output.
 
 ## Install
 
