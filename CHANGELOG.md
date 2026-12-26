@@ -5,7 +5,7 @@ All notable changes to Shunt are documented in this file.
 ## [Unreleased]
 
 ### Added
-- Desktop GUI (`build/shunt`): Added `--theme <name>` support (live and `--headless`) and toolbar cycling across all 11 `hlgui` presets (`dark`, `light`, `high-contrast`, `midnight`, `warm-paper`, `cinema`, `bauhaus`, `linen`, `telemetry`, `bento`, `monochrome`) (`src/ui/theme.hln`, `src/ui/app.hln`, `src/main.hln`).
+- Desktop GUI (`build/shunt`): Added `--theme <name>` support (live and `--headless`) and toolbar cycling across all available `hlgui` presets (dynamically picking up all 17 presets including `h-daylight`, `h-obsidian`, `hv-daylight`, `hv-midnight`, `h-wave`, and `h-workbench` alongside the 11 legacy presets) (`src/ui/theme.hln`, `src/ui/app.hln`, `src/main.hln`, `tests/ui_headless_test.hln`).
 
 ## [0.1.0] - 2026-12-19
 

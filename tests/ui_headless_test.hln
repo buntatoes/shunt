@@ -70,4 +70,24 @@ def test_headless_all_tabs_distinct_and_rendered() -> Void
     end
     i += 1
   end
+
+  # Verify new Material 3 Expressive H & HV themes are exposed and render cleanly
+  t.assert(th.shunt_theme_count() >= 17, "shunt exposes all 17 hlgui themes")
+  t.assert_eq(th.shunt_theme_index_from_name("h-daylight"), 11, "shunt resolves h-daylight")
+  t.assert_eq(th.shunt_theme_index_from_name("h-obsidian"), 12, "shunt resolves h-obsidian")
+  t.assert_eq(th.shunt_theme_index_from_name("hv-daylight"), 13, "shunt resolves hv-daylight")
+  t.assert_eq(th.shunt_theme_index_from_name("hv-midnight"), 14, "shunt resolves hv-midnight")
+  inp2 = ui.InputState.new()
+  c2 = cv.canvas_init(px, w, h)
+  cv.canvas_set_font(&c2, &fe)
+  u2 = ui.Ui.new(c2, th.shunt_theme_by_index(12), inp2)
+  u2.begin_frame_styled(c2, th.shunt_theme_by_index(12), th.shunt_theme_style_by_index(12), inp2)
+  _ = app_ui.render_shunt_app(u2, app, h)
+  u2.end_frame()
+  h_obs = checksum_buffer(px, (w * h).to_usize)
+  u2.begin_frame_styled(c2, th.shunt_theme_by_index(11), th.shunt_theme_style_by_index(11), inp2)
+  _ = app_ui.render_shunt_app(u2, app, h)
+  u2.end_frame()
+  h_day = checksum_buffer(px, (w * h).to_usize)
+  t.assert(h_obs != h_day, "h-obsidian and h-daylight render distinct Shunt frames")
 end
