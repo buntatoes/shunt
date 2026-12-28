@@ -1,0 +1,15 @@
+[package]
+name = "shunt"
+version = "0.1.0"
+entry = "src/main.hln"
+opt = 2
+
+[dependencies]
+hlwin = "../hllibs/hlwin"
+hlgraphics = "../hllibs/hlgraphics"
+hlshaders = "../hllibs/hlshaders"
+hlgui = "../hllibs/hlgui"
+hl_zip = "../hllibs/hl_zip"
+hl_xml = "../hllibs/hl_xml"
+hl_datetime = "../hllibs/hl_datetime"
+hl_cli = "../hllibs/hl_cli"
