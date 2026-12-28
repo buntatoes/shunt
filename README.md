@@ -1,6 +1,6 @@
 # Shunt
 
-[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-blueviolet.svg)](LICENSE)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-black.svg)](LICENSE)
 
 An automotive and battery-lab measurement viewer, live CAN logger, and CLI written in [H](https://github.com/hlangdev/h-lang).
 

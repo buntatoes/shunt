@@ -2,7 +2,7 @@
 
 All notable changes to Shunt are documented in this file.
 
-## [Unreleased]
+## [0.1.1] - 2026-12-27
 
 ### Changed
 - Licensed under the **MIT + No Capture License (MITNC-1.1)** (`LicenseRef-MITNC-1.1`, source-available).
